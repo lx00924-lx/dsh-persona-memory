@@ -20,9 +20,45 @@
 ## 验
 
 ```bash
-node _test-core.mjs        # 30 项单元测试，不用启动 DSH
-node _verify-inject.cjs    # 端到端：重启 DSH 之后跑
+node _test-core.mjs        # 41 项单元测试（注入/写回），不用启动 DSH
+node _test-search.mjs      # 25 项单元测试（主动回忆），不用启动 DSH
+node _verify-inject.cjs    # 端到端：注入 + 写回（重启 DSH 之后跑）
+node _verify-search.cjs    # 端到端：memory_search 工具（重启 DSH 之后跑）
+node _test-writeback.cjs   # 写回完整性（用户 + 角色两半都在）
 ```
+
+## 主动回忆：`memory_search`
+
+除了"每轮自动注入热区"，插件还注册一个工具让**模型自己**翻旧账：
+
+```
+memory_search(query, sinceDays?, untilDays?, kind?, limit?)
+```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `query` | 关键词。中文两个字也能搜（走 LIKE 兜底）。留空则只按时间/类型过滤 |
+| `sinceDays` | 只要最近 N 天内的。如"这周聊的"填 `7` |
+| `untilDays` | 只要 N 天以前的。如"很久以前"填 `30` |
+| `kind` | `fact` / `promise` / `relation` / `event`（也可写中文：事实/承诺/关系/事件） |
+| `limit` | 最多几条，默认 10、上限 30（**夹住的**，防模型把上下文塞爆） |
+
+**为什么是个工具，而不是"每轮多注入一些"**：热区就 `budgetTokens` 那么大，
+全塞进去等于没重点；而"要不要回忆、搜什么词"本身就是判断，该归大脑
+（依据 `memory-design.md` §三）。**工具描述里写清楚什么时候该用**，
+比在 system 里写"请适时回忆"管用 —— 描述是模型每次都在看的。
+
+两块**故意**和"注入"做得不一样：
+
+- **给完整内容**，不是 `summary` —— 模型主动来查的，给摘要等于让它看不全
+- **时间给到分钟**（注入那边为省 token 只给到天）—— 既然是主动查，
+  多半就是为了搞清"什么时候的事"
+
+⚠️ **热区只覆盖最近 5 天，但温区会把更早的记忆（带摘要）一并注入** ——
+所以"更早的记忆一定不在上下文里"这个假设**是错的**。
+验证脚本在这上面栽过一次：写一条 10 天前的记忆、以为它不会被注入，
+结果它出现在【较早的摘要】里，于是"模型答对了"根本证明不了它检索过。
+现在验证改成**明确要求模型用这个工具**，提示里不含答案。
 
 ## 配置
 
@@ -36,9 +72,12 @@ node _verify-inject.cjs    # 端到端：重启 DSH 之后跑
         budgetTokens: 2000                  # 注入预算（记忆服务按它组装热/温/冷）
         injectEnabled: true
         writeBack: true
+        searchTool: true                    # 注册 memory_search（主动回忆）
         # injectAtStep: 1                   # 在第几步注入，默认首步
         # maxTurnChars: 800                 # 单条写回的内容上限
         # source: 'dsh:persona'             # 写回时的 source 标记
+        # searchLimit: 10                   # 检索默认几条
+        # searchMaxLimit: 30                # 检索上限（防上下文被塞爆）
 ```
 
 ## 三个关键设计（都是踩出来的，别"顺手优化"掉）

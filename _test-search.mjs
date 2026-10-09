@@ -1,0 +1,92 @@
+// 测 memory_search（主动回忆）—— 不启动 DSH，直接调导出的真实实现
+import { resolveConfig, searchMemory, renderHit, clampLimit } from './lib/index.js';
+
+const MEM = 'http://127.0.0.1:8787';
+let pass = 0, fail = 0;
+const ok = (cond, label, detail = '') => {
+  if (cond) { pass++; console.log(`  ✅ ${label}${detail ? '  — ' + detail : ''}`); }
+  else { fail++; console.log(`  ❌ ${label}${detail ? '  — ' + detail : ''}`); }
+};
+
+const cfg = resolveConfig({ memoryUrl: MEM, timeoutMs: 5000, searchLimit: 10, searchMaxLimit: 30 });
+
+console.log('════ 1. clampLimit（别让模型把上下文塞爆） ════');
+{
+  ok(clampLimit(undefined, cfg) === 10, '不传 → 默认 10', String(clampLimit(undefined, cfg)));
+  ok(clampLimit(3, cfg) === 3, '正常值原样通过');
+  ok(clampLimit(9999, cfg) === 30, '超大值被夹到上限 30', String(clampLimit(9999, cfg)));
+  ok(clampLimit(0, cfg) === 10, '0 视为不传 → 默认');
+  ok(clampLimit(-5, cfg) === 10, '负数 → 默认');
+  ok(clampLimit('abc', cfg) === 10, '非数字 → 默认');
+  ok(clampLimit(7.9, cfg) === 7, '小数向下取整');
+}
+
+console.log('\n════ 2. renderHit（渲染成一行） ════');
+{
+  const line = renderHit({
+    id: 1, kind: 'fact', ts: '2026-10-09 09:37:16',
+    content: '用户养了一只叫「锅贴」的橘猫',
+  });
+  ok(line === '- (2026-10-09 09:37 事实) 用户养了一只叫「锅贴」的橘猫', '格式正确', line);
+  ok(line.includes('09:37'), '★时间给到分钟（注入那边只到天）');
+  const ev = renderHit({ id: 2, kind: 'promise', ts: '2026-10-08 21:00:00', content: '答应过 x' });
+  ok(ev.includes('承诺'), '类型译成中文');
+  const unknown = renderHit({ id: 3, kind: 'weird', ts: '2026-10-08 21:00:00', content: 'x' });
+  ok(unknown.includes('weird'), '未知类型原样显示（不崩）');
+  const multi = renderHit({ id: 4, kind: 'event', ts: '2026-10-09 10:00:00', content: 'a\nb\n\nc' });
+  ok(!multi.includes('\n'), '内容里的换行被压平（保证一行一条）', JSON.stringify(multi));
+}
+
+console.log('\n════ 3. searchMemory 真连记忆库 ════');
+{
+  const all = await searchMemory(cfg, { limit: 5 }, null);
+  ok(Array.isArray(all.results), '返回结构正确');
+  ok(all.count <= 5, `limit=5 生效（拿到 ${all.count} 条）`);
+  ok(all.results.every((r) => r.startsWith('- (')), '每条都是「- (时间 类型) 内容」格式');
+
+  const cat = await searchMemory(cfg, { query: '锅贴', limit: 5 }, null);
+  ok(cat.count > 0, '关键词「锅贴」搜得到', `${cat.count} 条`);
+  if (cat.count) console.log(`     ${cat.results[0].slice(0, 80)}`);
+
+  const noHit = await searchMemory(cfg, { query: 'ZZ不存在的词ZZ', limit: 5 }, null);
+  ok(noHit.count === 0, '搜不到时返回 0 条（不是报错）');
+
+  // 两字中文（走 LIKE 兜底的那条路）
+  const two = await searchMemory(cfg, { query: '用户', limit: 5 }, null);
+  ok(two.count > 0, '两个中文字也能搜（trigram 的 LIKE 兜底）', `${two.count} 条`);
+
+  // 时间窗口：sinceDays 与 untilDays 在同一点上互补（近 + 旧 = 总数）
+  const total = await searchMemory(cfg, { limit: 40 }, null);
+  const recent = await searchMemory(cfg, { sinceDays: 0.02, limit: 40 }, null);
+  const old = await searchMemory(cfg, { untilDays: 0.02, limit: 40 }, null);
+  ok(recent.count + old.count >= total.count - 1, '时间窗口互补（近 + 旧 = 总数）',
+    `${recent.count} + ${old.count} vs 总 ${total.count}`);
+  ok(recent.results.every((r) => !r.includes('2026-10-08')), 'sinceDays 真的过滤掉了昨天的',
+    `近 ${recent.count} 条`);
+
+  // 类型过滤
+  const facts = await searchMemory(cfg, { kind: 'fact', limit: 10 }, null);
+  ok(facts.count > 0 && facts.results.every((r) => r.includes('事实')), 'kind=fact 只返回事实类',
+    `${facts.count} 条`);
+
+  // 中文类型名（记忆服务支持别名）
+  const promises = await searchMemory(cfg, { kind: '承诺', limit: 10 }, null);
+  ok(promises.count > 0 && promises.results.every((r) => r.includes('承诺')),
+    'kind 也可以用中文（承诺）', `${promises.count} 条`);
+
+  // 组合：关键词 + 时间
+  const combo = await searchMemory(cfg, { query: '猫', sinceDays: 1, limit: 10 }, null);
+  ok(Array.isArray(combo.results), '关键词+时间 组合可用', `${combo.count} 条`);
+}
+
+console.log('\n════ 4. 记忆库离线时的行为 ════');
+{
+  const off = await searchMemory(resolveConfig({ memoryUrl: 'http://127.0.0.1:9', timeoutMs: 800 }), { query: 'x' }, null);
+  ok(off.count === 0 && off.results.length === 0, '离线 → 返回 0 条（不抛错、不卡住）');
+  const empty = await searchMemory(resolveConfig({ memoryUrl: '' }), { query: 'x' }, null);
+  ok(empty.count === 0, 'memoryUrl 为空 → 早退');
+}
+
+console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);
+console.log(fail === 0 ? '  🎉 全通过' : '  ⚠️ 有失败项');
+process.exitCode = fail ? 1 : 0;
