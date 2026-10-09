@@ -134,9 +134,23 @@ console.log('\n════ 6. 真连记忆库 ════');
   ok(empty === '', 'memoryUrl 为空时早退');
 
   // 写一条再删掉（验证 saveMemory 真的能写）
+  //
+  // ⚠️ **必须真的删掉**。这里以前只写不删（注释写着"再删掉"但没删），
+  // 于是每跑一次测试就往**用户真实的记忆库**里留一条 `测试写入 ZZPMTEST…`，
+  // 而且 `source=test:persona-memory` 不在 exclude_sources 里 ——
+  // 结果是它**每轮都被注入进上下文**。实测积了 3 条才被发现。
+  // 测试不许弄脏用户的数据。
   const mark = 'ZZPMTEST' + Date.now();
   const r = await saveMemory(resolveConfig({ memoryUrl: MEM }), `测试写入 ${mark}`, 'event', 'test:persona-memory', null);
   ok(r !== null, 'saveMemory 写入成功', r ? `id=${r.memory?.id ?? r.id ?? '?'}` : '返回 null');
+
+  const mid = r?.memory?.id ?? r?.id;
+  if (mid != null) {
+    const del = await fetch(`${MEM}/memory/${mid}`, { method: 'DELETE' });
+    ok(del.ok, '写完立刻删掉（不留垃圾在用户的库里）', `DELETE /memory/${mid} → ${del.status}`);
+    const back = await fetch(`${MEM}/memory/${mid}`);
+    ok(back.status === 404, '确认删干净了', `再取 → HTTP ${back.status}`);
+  }
 }
 
 console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);

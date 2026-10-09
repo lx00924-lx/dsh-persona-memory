@@ -30,11 +30,15 @@ console.log('════ 1. apply() 注册出了哪些工具 ════');
 apply(fakeCtx, { memoryUrl: MEM });
 ok(tools.has('memory_search'), 'memory_search 还在（没被改坏）');
 ok(tools.has('archive_append'), '注册了 archive_append');
+ok(tools.has('archive_remove'), '注册了 archive_remove');
 ok(tools.has('archive_replace'), '注册了 archive_replace');
-ok(tools.size === 3, `一共 3 个工具`, `实际 ${tools.size} 个：${[...tools.keys()].join(', ')}`);
+ok(tools.has('archive_read'), '注册了 archive_read');
+ok(tools.size === 5, '一共 5 个工具', `实际 ${tools.size} 个：${[...tools.keys()].join(', ')}`);
 
 const append = tools.get('archive_append');
+const remove = tools.get('archive_remove');
 const replace = tools.get('archive_replace');
+const read = tools.get('archive_read');
 
 console.log('\n════ 2. 工具定义的形状（模型看不看得懂） ════');
 // ⚠️ defineTool 会把简写的 parameters **规范化成 JSON Schema**：
@@ -53,7 +57,11 @@ ok(props(append).section?.type === 'string', '可选参数 section 也在（模�
 ok(props(replace).find?.type === 'string' && props(replace).replace?.type === 'string',
   'archive_replace 的 properties 有 find / replace',
   Object.keys(props(replace)).join(', '));
-ok(typeof append.execute === 'function' && typeof replace.execute === 'function', '两个都有 execute');
+ok(props(remove).find?.type === 'string', 'archive_remove 的 properties 有 find',
+  Object.keys(props(remove)).join(', '));
+ok(props(read).path?.type === 'string' && props(read).tail?.type === 'number',
+  'archive_read 的 properties 有 path / tail', Object.keys(props(read)).join(', '));
+ok([append, remove, replace, read].every((t) => typeof t.execute === 'function'), '四个都有 execute');
 
 console.log('\n════ 3. 真的执行一遍（打真实记忆库） ════');
 // 找一个真实存在的档案文件来复制
@@ -85,6 +93,37 @@ if (!files.length) {
 
     const r2 = await replace.execute({ path: tmp, find: '根本没有这段', replace: 'x' }, {});
     ok(r2.ok === false, '找不到原文 → ok:false（**不静默成功**）', r2.message.slice(0, 34));
+
+    // 删除：承诺办完了就靠它把那一行去掉
+    const d1 = await remove.execute({ path: tmp, find: '- 改过了' }, {});
+    ok(d1.ok === true, 'archive_remove 成功', d1.message);
+    ok(!(await fs.readFile(tmpPath, 'utf8')).includes('改过了'), '那一行真的没了');
+
+    const d2 = await remove.execute({ path: tmp, find: '根本没有这段' }, {});
+    ok(d2.ok === false, '删不存在的 → ok:false（不静默）', d2.message.slice(0, 30));
+
+    const d3 = await remove.execute({ path: tmp, find: '-' }, {});
+    ok(d3.ok === false, '匹配到多处 → ok:false（不瞎猜删哪条）', d3.message.slice(0, 30));
+
+    // 只追加的文件：日记改不了删不了，但能追加
+    const diary = files.find((f) => f.path.startsWith('日记/'));
+    if (diary) {
+      const e1 = await replace.execute({ path: diary.path, find: 'x', replace: 'y' }, {});
+      ok(e1.ok === false, '改日记 → ok:false（只追加）', e1.message.slice(0, 34));
+      const e2 = await remove.execute({ path: diary.path, find: 'x' }, {});
+      ok(e2.ok === false, '删日记 → ok:false（只追加）', e2.message.slice(0, 34));
+    } else {
+      console.log('  （没有 日记/ 下的文件，跳过只追加的用例）');
+    }
+
+    // 按需读（日记太长不适合每轮带，靠它读）
+    const rd1 = await read.execute({ path: tmp }, {});
+    ok(rd1.ok === true && rd1.text.includes('——'), 'archive_read 读得到', `${rd1.text.length} 字`);
+    const rd2 = await read.execute({ path: tmp, tail: 2 }, {});
+    ok(rd2.ok === true && rd2.text.split('\n').length <= 4, 'tail 参数生效（只要最后几行）',
+      `${rd2.text.split('\n').length} 行`);
+    const rd3 = await read.execute({ path: '根本没有这个文件.md' }, {});
+    ok(rd3.ok === false, '读不存在的 → ok:false', rd3.text.slice(0, 26));
 
     const r3 = await append.execute({ path: '../越界.md', text: 'x' }, {});
     ok(r3.ok === false, '路径越界 → ok:false', r3.message.slice(0, 30));
