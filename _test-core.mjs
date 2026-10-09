@@ -1,7 +1,7 @@
 // 测 dsh-persona-memory 的核心逻辑（不启动 DSH，直接调导出的真实实现）
 import {
   resolveConfig, fetchMemory, saveMemory,
-  collectTurn, renderTurn, hasMemorySnapshot, textOf,
+  collectTurn, renderTurn, hasMemorySnapshot, textOf, stripSystemNoise,
 } from './lib/index.js';
 
 const MEM = 'http://127.0.0.1:8787';
@@ -36,6 +36,22 @@ console.log('\n════ 2. textOf（content 的各种形状） ════'
   ok(textOf({ content: [{ type: 'image', data: 'xx' }, { type: 'text', text: '只取文本' }] }) === '只取文本', '忽略非文本块');
   ok(textOf({ content: null }) === '', 'null 安全');
   ok(textOf(undefined) === '', 'undefined 安全');
+}
+
+console.log('\n════ 2.5 stripSystemNoise（防 AGENTS.md 灌进记忆库） ════');
+{
+  // 实测的真实形态：用户的话后面跟着一大段系统注入的 workspace instructions
+  const dirty =
+    '请只回一句话：把「青椒」和「土豆」两个词倒过来念。\n' +
+    '<system-reminder>\nThe following workspace instructions may be relevant...\n' +
+    'Instructions from: AGENTS.md\n# 核心架构与安全准则\n- 本项目是...';
+  const clean = stripSystemNoise(dirty);
+  ok(clean === '请只回一句话：把「青椒」和「土豆」两个词倒过来念。',
+    '剥掉 system-reminder 及其后的全部内容', JSON.stringify(clean.slice(0, 30)));
+  ok(stripSystemNoise('<system-reminder>整条都是噪声') === '', '整条都是噪声 → 空串（会被跳过）');
+  ok(stripSystemNoise('正常的一句用户话') === '正常的一句用户话', '正常内容不受影响');
+  ok(stripSystemNoise('') === '' && stripSystemNoise(undefined) === '', '空/undefined 安全');
+  ok(stripSystemNoise('  前后有空白  ') === '前后有空白', '去空白');
 }
 
 console.log('\n════ 3. hasMemorySnapshot ════');
