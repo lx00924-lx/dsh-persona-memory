@@ -1,0 +1,19 @@
+{
+  "name": "dsh-persona-memory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "把本地记忆库注入 DSH 的每一轮对话，并把对话写回记忆库 —— 让 DSH 用本地模型时\"记得住\"",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "license": "Apache-2.0",
+  "dsh": {
+    "plugin": true
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/dsh-session": "*"
+  }
+}

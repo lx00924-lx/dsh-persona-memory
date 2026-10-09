@@ -1,0 +1,6 @@
+# 依赖 junction（指向 DSH 安装目录，不是真依赖）
+node_modules/
+# 安装脚本的备份
+*.bak-*
+# 日志
+*.log

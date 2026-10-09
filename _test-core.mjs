@@ -1,0 +1,116 @@
+// 测 dsh-persona-memory 的核心逻辑（不启动 DSH，直接调导出的真实实现）
+import {
+  resolveConfig, fetchMemory, saveMemory,
+  collectTurn, renderTurn, hasMemorySnapshot, textOf,
+} from './lib/index.js';
+
+const MEM = 'http://127.0.0.1:8787';
+let pass = 0, fail = 0;
+const ok = (cond, label, detail = '') => {
+  if (cond) { pass++; console.log(`  ✅ ${label}${detail ? '  — ' + detail : ''}`); }
+  else { fail++; console.log(`  ❌ ${label}${detail ? '  — ' + detail : ''}`); }
+};
+
+console.log('════ 1. resolveConfig ════');
+{
+  const d = resolveConfig({});
+  ok(d.memoryUrl === 'http://127.0.0.1:8787', '默认 memoryUrl', d.memoryUrl);
+  ok(d.budgetTokens === 2000, '默认预算 2000', String(d.budgetTokens));
+  ok(d.injectEnabled === true && d.writeBack === true, '注入/写回默认开');
+  ok(d.source === 'dsh:persona', 'source 与 ask_brain 区分开', d.source);
+
+  const o = resolveConfig({ budgetTokens: '500', injectEnabled: false, memoryUrl: '  ' });
+  ok(o.budgetTokens === 500, '字符串数字被转成数字', String(o.budgetTokens));
+  ok(o.injectEnabled === false, 'injectEnabled=false 生效');
+  ok(o.memoryUrl === '', 'memoryUrl 被 trim 成空', JSON.stringify(o.memoryUrl));
+
+  const bad = resolveConfig({ timeoutMs: -1, budgetTokens: 0, maxTurnChars: 'x' });
+  ok(bad.timeoutMs === 5000 && bad.budgetTokens === 2000, '非法值回落默认',
+    `timeout=${bad.timeoutMs} budget=${bad.budgetTokens}`);
+}
+
+console.log('\n════ 2. textOf（content 的各种形状） ════');
+{
+  ok(textOf({ content: '纯字符串' }) === '纯字符串', '字符串 content');
+  ok(textOf({ content: [{ type: 'text', text: '块A' }, { type: 'text', text: '块B' }] }) === '块A块B', '块数组');
+  ok(textOf({ content: [{ type: 'image', data: 'xx' }, { type: 'text', text: '只取文本' }] }) === '只取文本', '忽略非文本块');
+  ok(textOf({ content: null }) === '', 'null 安全');
+  ok(textOf(undefined) === '', 'undefined 安全');
+}
+
+console.log('\n════ 3. hasMemorySnapshot ════');
+{
+  const withSnap = [
+    { role: 'user', content: '你好' },
+    { role: 'user', source: { kind: 'plugin', plugin: 'persona-memory' }, content: '记忆' },
+  ];
+  ok(hasMemorySnapshot(withSnap) === true, '认得出本插件的快照');
+  ok(hasMemorySnapshot([{ role: 'user', content: '你好' }]) === false, '普通历史判定为没有');
+  ok(hasMemorySnapshot([
+    { role: 'user', source: { kind: 'plugin', plugin: 'time-context' }, content: 'x' },
+  ]) === false, '别的插件的快照不算（只认自己）');
+  ok(hasMemorySnapshot([]) === false && hasMemorySnapshot(undefined) === false, '空/undefined 安全');
+}
+
+console.log('\n════ 4. collectTurn（假 agent，重点验过滤） ════');
+{
+  // 构造：第 1 轮（含一条插件注入），第 2 轮
+  const events = {
+    0: { type: 'turn/start', data: { turn: 1 } },
+    1: { type: 'user/message', data: { content: '第一轮用户话' } },
+    2: { type: 'assistant/message', data: { content: [{ type: 'text', text: '第一轮回答' }] } },
+    3: { type: 'turn/start', data: { turn: 2 } },
+    4: { type: 'user/message', data: { source: { kind: 'plugin', plugin: 'persona-memory' }, content: '【你的长期记忆】…' } },
+    5: { type: 'user/message', data: { content: '第二轮用户话' } },
+    6: { type: 'assistant/message', data: { content: '第二轮回答' } },
+  };
+  const agent = { session: { seq: 7, eventAt: (s) => events[Number(s)] ?? null } };
+
+  const t2 = collectTurn(agent, 2);
+  ok(t2 !== null, '拿得到第 2 轮');
+  ok(t2.users.join() === '第二轮用户话', '用户话正确（且没混进第 1 轮）', JSON.stringify(t2.users));
+  ok(t2.assistants.join() === '第二轮回答', '回答正确', JSON.stringify(t2.assistants));
+  ok(!JSON.stringify(t2).includes('长期记忆'), '✅ 插件注入的快照被过滤掉了（关键：否则会回声污染记忆库）');
+
+  // 找不到本轮开头 → 宁可不写
+  const t9 = collectTurn(agent, 9);
+  ok(t9 === null, 'turn 号对不上时返回 null（不写错数据）');
+
+  // 没有 session 也不能炸
+  ok(collectTurn({}, 1) === null, '没有 session 时安全返回 null');
+}
+
+console.log('\n════ 5. renderTurn ════');
+{
+  const s = renderTurn({ users: ['我问了'], assistants: ['它答了'] });
+  ok(s.includes('用户说：我问了') && s.includes('角色回答：它答了'), '格式正确');
+  const s2 = renderTurn({ users: ['只有用户'], assistants: [] });
+  ok(s2 === '用户说：只有用户', '只有用户时不留空行', JSON.stringify(s2));
+}
+
+console.log('\n════ 6. 真连记忆库 ════');
+{
+  const cfg = resolveConfig({ memoryUrl: MEM, budgetTokens: 2000 });
+  const mem = await fetchMemory(cfg, null);
+  ok(mem.length > 0, 'fetchMemory 拿到内容', `${mem.length} 字符`);
+  ok(mem.includes('【最近的记忆】') || mem.includes('记忆库'), '内容形状对');
+  console.log('  ── 前 3 行 ──');
+  for (const l of mem.split('\n').slice(0, 3)) console.log(`     ${l}`);
+
+  // 离线时不能抛
+  const off = await fetchMemory(resolveConfig({ memoryUrl: 'http://127.0.0.1:9', timeoutMs: 800 }), null);
+  ok(off === '', '记忆库离线时返回空串（不抛、不阻塞）');
+
+  const empty = await fetchMemory(resolveConfig({ memoryUrl: '' }), null);
+  ok(empty === '', 'memoryUrl 为空时早退');
+
+  // 写一条再删掉（验证 saveMemory 真的能写）
+  const mark = 'ZZPMTEST' + Date.now();
+  const r = await saveMemory(resolveConfig({ memoryUrl: MEM }), `测试写入 ${mark}`, 'event', 'test:persona-memory', null);
+  ok(r !== null, 'saveMemory 写入成功', r ? `id=${r.memory?.id ?? r.id ?? '?'}` : '返回 null');
+}
+
+console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);
+if (fail === 0) console.log('  🎉 全通过');
+else console.log('  ⚠️ 有失败项，见上');
+process.exitCode = fail ? 1 : 0;
