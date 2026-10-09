@@ -29,13 +29,26 @@ console.log('════ 1. resolveConfig ════');
     `timeout=${bad.timeoutMs} budget=${bad.budgetTokens}`);
 }
 
-console.log('\n════ 2. textOf（content 的各种形状） ════');
+console.log('\n════ 2. textOf（两种事件结构 —— "角色回答丢失"的根因就在这） ════');
 {
-  ok(textOf({ content: '纯字符串' }) === '纯字符串', '字符串 content');
-  ok(textOf({ content: [{ type: 'text', text: '块A' }, { type: 'text', text: '块B' }] }) === '块A块B', '块数组');
-  ok(textOf({ content: [{ type: 'image', data: 'xx' }, { type: 'text', text: '只取文本' }] }) === '只取文本', '忽略非文本块');
+  // user/message：content 直接挂在 data 上
+  ok(textOf({ content: '纯字符串' }) === '纯字符串', 'user：字符串 content');
+  ok(textOf({ content: [{ type: 'text', text: '块A' }, { type: 'text', text: '块B' }] }) === '块A块B', 'user：块数组');
+  ok(textOf({ content: [{ type: 'image', data: 'xx' }, { type: 'text', text: '只取文本' }] }) === '只取文本', 'user：忽略非文本块');
+
+  // assistant/message：消息包在 message 字段里 —— 漏掉这个就永远拿不到角色的话
+  ok(textOf({ message: { content: [{ type: 'text', text: '助手说的话' }] } }) === '助手说的话',
+    'assistant：message.content 结构（★关键）');
+  ok(textOf({ message: { content: '字符串形式' } }) === '字符串形式', 'assistant：字符串 content');
+  ok(textOf({ message: { content: [{ type: 'tool-call', name: 'read' }] } }) === '',
+    'assistant：只有 tool-call → 空串（工具调用不进记忆）');
+  ok(textOf({ message: { content: [{ type: 'tool-call' }, { type: 'text', text: '说了一句' }] } }) === '说了一句',
+    'assistant：tool-call 与 text 混排只取 text');
+
+  ok(textOf({ content: 'user的', message: { content: '不该取这个' } }) === 'user的', '同时存在时优先 content');
   ok(textOf({ content: null }) === '', 'null 安全');
-  ok(textOf(undefined) === '', 'undefined 安全');
+  ok(textOf(undefined) === '' && textOf({}) === '', 'undefined/空对象安全');
+  ok(textOf({ message: {} }) === '', 'message 里没有 content 时安全');
 }
 
 console.log('\n════ 2.5 stripSystemNoise（防 AGENTS.md 灌进记忆库） ════');
