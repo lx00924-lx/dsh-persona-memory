@@ -20,12 +20,18 @@
 ## 验
 
 ```bash
-node _test-core.mjs        # 41 项单元测试（注入/写回），不用启动 DSH
-node _test-search.mjs      # 25 项单元测试（主动回忆），不用启动 DSH
-node _verify-inject.cjs    # 端到端：注入 + 写回（重启 DSH 之后跑）
-node _verify-search.cjs    # 端到端：memory_search 工具（重启 DSH 之后跑）
-node _test-writeback.cjs   # 写回完整性（用户 + 角色两半都在）
+node _test-core.mjs           # 41 项单元测试（注入/写回），不用启动 DSH
+node _test-search.mjs         # 25 项单元测试（主动回忆），不用启动 DSH
+node _test-archive-tools.mjs  # 19 项：两个写档案的工具，**真的执行一遍**，不用启动 DSH
+node _verify-inject.cjs       # 端到端：注入 + 写回（重启 DSH 之后跑）
+node _verify-search.cjs       # 端到端：memory_search 工具（重启 DSH 之后跑）
+node _test-writeback.cjs      # 写回完整性（用户 + 角色两半都在）
 ```
+
+⚠️ `_test-archive-tools.mjs` 为什么值得存在：用户插件**没有热重载**，改完必须重启 DSH，
+而"重启一次才发现工具有问题"代价很大（重启会杀掉正在跑的会话）。
+它用一个假 `ctx` 把 `apply()` 跑一遍，把注册出来的工具定义抓下来**真的执行**，
+于是"模型点下去会发生什么"在重启前就能验完。需要记忆库在 8787 上跑着。
 
 ## 主动回忆：`memory_search`
 
@@ -53,6 +59,36 @@ memory_search(query, sinceDays?, untilDays?, kind?, limit?)
 - **给完整内容**，不是 `summary` —— 模型主动来查的，给摘要等于让它看不全
 - **时间给到分钟**（注入那边为省 token 只给到天）—— 既然是主动查，
   多半就是为了搞清"什么时候的事"
+
+## 自己写档案：`archive_append` / `archive_replace`
+
+`记忆/*.md` 那几份（`关于用户` / `关系状态` / `承诺与待办` / `日记`）设计上就是
+**角色可读写**的。装上这两个工具，它就能自己往里写 —— 只有它知道这一轮里什么值得留下来。
+
+```
+archive_append(path, text, section?)      # 往后加。section 可选：插到某个 ## 小节末尾
+archive_replace(path, find, replace)      # 改已写好的一段。find 必须一字不差且只出现一次
+```
+
+⚠️ **故意不给"整份重写"**：它是小模型，一次输出几百字必然丢东西，
+而这几份里存的是关于用户的长期事实。追加和锚定替换都是"**只能加、不能减**"，
+和"压缩绝不覆盖原文"是同一条原则。
+
+⚠️ **失败必须让它看见**：这两个工具不复用 `requestJson`（那个失败一律返回 `null`），
+而是把 HTTP 状态和 `detail` 一起带回来，返回 `{ok:false, message:"没写进去：…"}`。
+静默失败会让它以为记下了、下次又"不记得"，而根因完全看不出来。
+
+几个具体保证（都有测试）：
+
+| 情况 | 行为 |
+| :--- | :--- |
+| `section` 写错 | 报错，**并列出文件里有哪些小节** |
+| `find` 找不到 | 报错 —— 绝不"看起来成功了其实没改" |
+| `find` 出现多次 | 报错并说明几处，让它多带上下文，**不随便挑一处改** |
+| 路径越界 / 文件不存在 | 拒绝（`/archive` 那套白名单，只认 .md 且必须在档案目录内） |
+| 每次写入前 | 留一份 `.bak`，写错能回退一步 |
+
+写档案**不用重启 DSH** —— 插件每轮现调 `/context`，改完下一轮就在上下文里了。
 
 ⚠️ **热区只覆盖最近 5 天，但温区会把更早的记忆（带摘要）一并注入** ——
 所以"更早的记忆一定不在上下文里"这个假设**是错的**。
