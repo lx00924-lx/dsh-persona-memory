@@ -71,6 +71,9 @@ console.log('\n════ 2. resolveConfig 的日记配置 ════');
   ok(def.diaryPrompt.length > 10, '有默认提示词', `${def.diaryPrompt.length} 字`);
   ok(!/必须|一定要|务必/.test(def.diaryPrompt), '默认提示词里没有硬性要求（写不写由模型定）');
   ok(/不写/.test(def.diaryPrompt), '默认提示词明确允许"不写"');
+  // ⚠️ 默认提示词里**不能**出现"今天"：日期由插件钉在最前面（见 fire()），
+  // 这里再写一个"今天"就等于给了两个互相竞争的时间基准。
+  ok(!/今天/.test(def.diaryPrompt), '默认提示词里没有含糊的"今天"（日期归插件管）');
   ok(resolveConfig({ diaryPrompt: '   ' }).diaryPrompt === def.diaryPrompt, '空白提示词回落默认值');
   ok(resolveConfig({ diarySessionId: ' abc ' }).diarySessionId === 'abc', 'diarySessionId 去空格');
   ok(resolveConfig({}).diarySessionId === '', 'diarySessionId 默认空 = 用最近活跃的会话');
@@ -172,6 +175,17 @@ try {
   ok(resumeCalls.length === 0, '会话本来就活着 → 没去唤醒（resume 不该被调用）');
   ok(/写日记/.test(msgsOf(alive)[0]), '塞的是日记提示词', JSON.stringify(msgsOf(alive)[0].slice(0, 30)));
   ok(!/必须|一定要/.test(msgsOf(alive)[0]), '提示词里没有硬性要求');
+
+  // ⚠️ 日期必须**出现在文本里**，不能只说"今天"：followup 是排队的，
+  // 消息可能过很久才跑起来（实测 06:40 投的、07:08 才处理），
+  // 跨了午夜的话它会照"今天"把日记写到第二天去，而且不报错。
+  // 这里的时间是假时钟拨到 2026-10-12，所以提示词里必须出现这一天。
+  const dayWanted = localDay(new Date(nowMs));
+  ok(msgsOf(alive)[0].includes(dayWanted),
+    `提示词里钉着具体日期 ${dayWanted}`, msgsOf(alive)[0].slice(0, 34));
+  ok(/是 20\d\d-\d\d-\d\d 这天/.test(msgsOf(alive)[0]) ||
+     /写 20\d\d-\d\d-\d\d 这天/.test(msgsOf(alive)[0]),
+    '日期是"写 XXXX-XX-XX 这天"的形状（不是含糊的"今天"）');
 
   // ⚠️ 这条是防"回声污染"的关键：source.kind 不是 plugin 的话，
   // 这句"该写日记了"会被写回逻辑当成**用户说的话**记进记忆库。
