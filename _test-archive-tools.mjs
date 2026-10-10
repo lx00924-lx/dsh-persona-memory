@@ -105,15 +105,57 @@ if (!files.length) {
     const d3 = await remove.execute({ path: tmp, find: '-' }, {});
     ok(d3.ok === false, '匹配到多处 → ok:false（不瞎猜删哪条）', d3.message.slice(0, 30));
 
-    // 只追加的文件：日记改不了删不了，但能追加
-    const diary = files.find((f) => f.path.startsWith('日记/'));
-    if (diary) {
-      const e1 = await replace.execute({ path: diary.path, find: 'x', replace: 'y' }, {});
-      ok(e1.ok === false, '改日记 → ok:false（只追加）', e1.message.slice(0, 34));
-      const e2 = await remove.execute({ path: diary.path, find: 'x' }, {});
-      ok(e2.ok === false, '删日记 → ok:false（只追加）', e2.message.slice(0, 34));
-    } else {
-      console.log('  （没有 日记/ 下的文件，跳过只追加的用例）');
+    // ── 「只追加」这个开关还在，但**默认已经不开给日记了** ──
+    //
+    // ⚠️ 上一版这里是「改日记应该失败」—— 那是按"日记只追加"写的。
+    // 那条规矩 2026-10-10 取消了（日记是角色自己的东西），于是这个用例**变成假通过**：
+    // 它传 `find:'x'`（文件里根本没有），失败原因其实是"找不到原文"，
+    // 而断言只看了 `ok === false` —— 看起来还在测「只追加」，实际什么都没测。
+    // 重写成两件事分开验：
+    //   ① 日记现在**能**改能删（用一个临时文件验，不碰真日记）
+    //   ② 「只追加」这套机制本身还能用（临时把它配上一份文件来验）
+    const guard = '_test-guard.md';
+    const guardPath = path.join(root, guard);
+    await fs.writeFile(guardPath, '# 只追加测试\n\n- 不会被改掉的一行\n', 'utf8');
+    try {
+      // ① 默认下（append_only 为空）改和删都通
+      // ⚠️ 锚点要**现加现用**：前面 `archive_remove` 的用例已经把 `- 改过了` 删掉了，
+      // 直接拿它当锚点会以"找不到原文"失败 —— 那不是在测"能不能改"。
+      await append.execute({ path: tmp, text: '- 用来验能不能改的一行' }, {});
+      const e1 = await replace.execute(
+        { path: tmp, find: '- 用来验能不能改的一行', replace: '- 改成功了' }, {});
+      ok(e1.ok === true, '默认下文件能改（不再有"只追加"限制）', e1.message);
+      ok((await fs.readFile(tmpPath, 'utf8')).includes('- 改成功了'), '改动真的落盘了');
+
+      // ② 把 guard 配成只追加，验证机制本身
+      const cfgRes = await fetch(`${MEM}/config`).then((r) => r.json());
+      const before = cfgRes.config.archive_append_only || [];
+      await fetch(`${MEM}/config`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archive_append_only: [...before, guard] }),
+      });
+      try {
+        const g1 = await replace.execute(
+          { path: guard, find: '- 不会被改掉的一行', replace: '- 改坏了' }, {});
+        ok(g1.ok === false && g1.message.includes('只追加'),
+          '配成只追加之后 → 改被拒（机制还在，只是默认不开给日记）', g1.message.slice(0, 30));
+        const g2 = await remove.execute({ path: guard, find: '- 不会被改掉的一行' }, {});
+        ok(g2.ok === false && g2.message.includes('只追加'), '配成只追加之后 → 删被拒',
+          g2.message.slice(0, 30));
+        const g3 = await append.execute({ path: guard, text: '- 追加是允许的' }, {});
+        ok(g3.ok === true, '配成只追加之后 → 追加仍然允许', g3.message);
+      } finally {
+        await fetch(`${MEM}/config`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ archive_append_only: before }),
+        });
+      }
+      const back = await fetch(`${MEM}/config`).then((r) => r.json());
+      ok(JSON.stringify(back.config.archive_append_only) === JSON.stringify(before),
+        '测试后 append_only 配置已还原', JSON.stringify(back.config.archive_append_only));
+    } finally {
+      await fs.rm(guardPath, { force: true });
+      await fs.rm(guardPath + '.bak', { force: true });
     }
 
     // 按需读（日记太长不适合每轮带，靠它读）
