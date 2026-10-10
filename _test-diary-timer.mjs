@@ -1,0 +1,266 @@
+// 测「每天到点自动让角色写日记」的定时器（不启动 DSH，直接驱动真实实现）。
+//
+// 为什么非要写这个测试：定时器的 bug **一天才暴露一次**，而且坏了的样子
+// 和"今天还没到点"长得一模一样 —— 没人会盯着两天日志去发现它没触发。
+// 所以这里把表拨快：patch 全局 Date + setInterval，手动敲 tick，
+// 几分钟里就能把"跨天""错过那一分钟""会话是冷的要唤醒""唤醒失败"全验一遍。
+//
+// 跑法：node _test-diary-timer.mjs
+// ⚠️ 全程**不联网、不碰记忆库、不碰真档案**：假 ctx + 假 agent，只验定时器自己。
+
+import { apply, resolveConfig, localDay, localHm, shouldFireDiary } from './lib/index.js';
+
+let pass = 0, fail = 0;
+const ok = (cond, label, detail = '') => {
+  if (cond) { pass++; console.log(`  ✅ ${label}${detail ? '  — ' + detail : ''}`); }
+  else { fail++; console.log(`  ❌ ${label}${detail ? '  — ' + detail : ''}`); }
+};
+
+// ════════ 1. localDay / localHm 必须是**本地**时间 ════════
+//
+// 这是整个定时器最容易埋雷的一处：写 `toISOString().slice(0,10)` 也可以"看起来对"，
+// 但那是 UTC —— 东八区的 22:00 在它眼里是**同一天的 14:00**，
+// 于是日记要么提前 8 小时写，要么"今天是几号"整个错位（跨零点时差一天）。
+// 判据不能拿固定串比对（换台机器换个时区就假失败），要比"本地 getter 换算出来的值"。
+console.log('════ 1. localDay / localHm 用的是本地时间 ════');
+{
+  const d = new Date(2026, 9, 12, 22, 0, 30); // 本地 2026-10-12 22:00:30
+  ok(localDay(d) === '2026-10-12', 'localDay 给出本地日期', localDay(d));
+  ok(localHm(d) === '22:00', 'localHm 给出本地时分', localHm(d));
+  // 直接指认那个坑：`toISOString` 给的是 UTC 时分，非 UTC 时区下**必然对不上** ——
+  // 写错的话日记会按 UTC 的 14:00 触发（东八区），也就是"提前 8 小时"。
+  // ⚠️ 判据要挑**凌晨**的时刻才看得出日期差：本地 22:00 在 UTC 仍是同一天，拿它验日期等于没验。
+  const offsetMin = d.getTimezoneOffset();
+  const hhmmUtc = `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+  ok(offsetMin === 0 ? hhmmUtc === '22:00' : hhmmUtc !== '22:00',
+    '与 toISOString（UTC）的时分差异符合本机时区',
+    `UTC 偏移 ${-offsetMin / 60} 小时 → UTC 说是 ${hhmmUtc}`);
+  const dDawn = new Date(2026, 9, 12, 2, 0, 0); // 本地凌晨两点
+  const utcDawnDay = dDawn.toISOString().slice(0, 10);
+  ok(offsetMin === 0 ? utcDawnDay === '2026-10-12' : utcDawnDay !== '2026-10-12',
+    '凌晨时刻的"今天是几号"本地与 UTC 会差一天（日期必须取本地）',
+    `本地 ${localDay(dDawn)} / UTC ${utcDawnDay}`);
+  // 补零：个位数月份/日期/时分不能漏 0，否则 '2026-1-2' 这种串既不能比大小也不好读
+  const d2 = new Date(2026, 0, 2, 9, 5, 0);
+  ok(localDay(d2) === '2026-01-02', '月/日补零', localDay(d2));
+  ok(localHm(d2) === '09:05', '时/分补零（这一条是 >= 字典序比较的前提）', localHm(d2));
+}
+
+// ════════ 2. resolveConfig：四个新键 ════════
+console.log('\n════ 2. resolveConfig 的日记配置 ════');
+{
+  ok(resolveConfig({}).diaryEnabled === false, '默认不开（不装好就自动写日记是越权）');
+  ok(resolveConfig({ diaryEnabled: true }).diaryEnabled === true, '显式 true 才开');
+  ok(resolveConfig({ diaryEnabled: 'yes' }).diaryEnabled === false, "只认布尔 true（'yes' 这种当没填）");
+  ok(resolveConfig({}).diaryAt === '22:00', '默认时间 22:00');
+
+  // 格式归一
+  ok(resolveConfig({ diaryAt: '9:05' }).diaryAt === '09:05', "'9:05' → '09:05'", resolveConfig({ diaryAt: '9:05' }).diaryAt);
+  ok(resolveConfig({ diaryAt: ' 22:00 ' }).diaryAt === '22:00', '两侧空格被吃掉');
+  ok(resolveConfig({ diaryAt: '22:00:00' }).diaryAt === '22:00', '多写秒 → 回落默认值（不猜）');
+  ok(resolveConfig({ diaryAt: '乱写' }).diaryAt === '22:00', '垃圾值回落默认值，不抛');
+  ok(resolveConfig({ diaryAt: null }).diaryAt === '22:00', 'null 回落默认值');
+
+  // ⚠️ 范围校验 —— 只验格式的话这两个会"通过"然后永远不触发，且日志里毫无异常
+  ok(resolveConfig({ diaryAt: '25:00' }).diaryAt === '22:00', "'25:00' 越界 → 回落（不是永远不响的静默坑）");
+  ok(resolveConfig({ diaryAt: '9:99' }).diaryAt === '22:00', "'9:99' 分越界 → 回落");
+  ok(resolveConfig({ diaryAt: '23:59' }).diaryAt === '23:59', '边界 23:59 收');
+  ok(resolveConfig({ diaryAt: '00:00' }).diaryAt === '00:00', '边界 00:00 收');
+
+  const def = resolveConfig({});
+  ok(def.diaryPrompt.length > 10, '有默认提示词', `${def.diaryPrompt.length} 字`);
+  ok(!/必须|一定要|务必/.test(def.diaryPrompt), '默认提示词里没有硬性要求（写不写由模型定）');
+  ok(/不写/.test(def.diaryPrompt), '默认提示词明确允许"不写"');
+  ok(resolveConfig({ diaryPrompt: '   ' }).diaryPrompt === def.diaryPrompt, '空白提示词回落默认值');
+  ok(resolveConfig({ diarySessionId: ' abc ' }).diarySessionId === 'abc', 'diarySessionId 去空格');
+  ok(resolveConfig({}).diarySessionId === '', 'diarySessionId 默认空 = 用最近活跃的会话');
+}
+
+// ════════ 3. shouldFireDiary 的真值表 ════════
+console.log('\n════ 3. shouldFireDiary 什么时候该响 ════');
+{
+  const cfg = { diaryAt: '22:00' };
+  const at = (s) => new Date(s); // 无时区后缀 → 按本地时间解释，正是我们要的
+  ok(shouldFireDiary(cfg, at('2026-10-12T22:00:00'), '') === true, '正好 22:00 → 响');
+  ok(shouldFireDiary(cfg, at('2026-10-12T21:59:59'), '') === false, '21:59 还差一秒 → 不响');
+  ok(shouldFireDiary(cfg, at('2026-10-12T22:37:00'), '') === true, '22:37 才想起来 → 补写（>= 的意义）');
+  ok(shouldFireDiary(cfg, at('2026-10-12T23:59:00'), '') === true, '当天最后一分钟仍然补');
+  ok(shouldFireDiary(cfg, at('2026-10-12T02:00:00'), '') === false, '凌晨 2 点 → 不响（新的一天还没到点）');
+  ok(shouldFireDiary(cfg, at('2026-10-12T22:00:00'), '2026-10-12') === false, '今天已经塞过 → 不再塞');
+  ok(shouldFireDiary(cfg, at('2026-10-13T22:00:00'), '2026-10-12') === true, '到了第二天 → 又响');
+  ok(shouldFireDiary(cfg, at('2026-10-13T09:00:00'), '2026-10-12') === false,
+    '隔天早上启动 → 不补昨天的（跨天不追）');
+  // 字典序 == 时间序，这是用字符串比较的前提
+  ok('09:05' < '10:00' && '10:00' < '22:00' && '22:00' > '09:05', 'HH:MM 补零后字典序等于时间序');
+  // 午夜整点的配置也要能被 >= 命中（00:00 是唯一"一整天都满足"的值）
+  ok(shouldFireDiary({ diaryAt: '00:00' }, at('2026-10-12T00:00:30'), '') === true, '00:00 配置在零点响');
+}
+
+// ════════ 4. 端到端：驱动**真实**的定时器（假 ctx + 假 agent） ════════
+//
+// 前面 1–3 只验了零件。这一段把 apply() 真的跑起来，patch 全局时钟和 setInterval，
+// 手动敲 tick，看它到底有没有把话递到 agent 手上 —— 顺带验 resume 那条冷会话路径。
+
+console.log('\n════ 4. 端到端：敲 tick 看有没有真塞进去 ════');
+
+const RealDate = globalThis.Date;
+let nowMs = RealDate.now();
+class FakeDate extends RealDate {
+  constructor(...a) { if (a.length === 0) { super(nowMs); } else { super(...a); } }
+  static now() { return nowMs; }
+}
+const setClock = (s) => { nowMs = new RealDate(s).getTime(); };
+
+const realSetInterval = globalThis.setInterval;
+const realClearInterval = globalThis.clearInterval;
+let tick = null;
+let cleared = 0;
+globalThis.setInterval = (fn) => { tick = fn; return 'FAKE_TIMER'; };
+globalThis.clearInterval = (id) => { if (id === 'FAKE_TIMER') cleared++; };
+
+/** 假的 agent：只记 followup 收到什么 */
+function makeAgent(id) {
+  const sent = [];
+  return { id, session: { header: { id } }, sent, followup: (m) => sent.push(m) };
+}
+
+/** 假的宿主 ctx：effect 立刻执行（拿到 tick），agents.get/resume 可编程，钩子存下来能手敲 */
+function makeCtx({ live = null, resumeFails = false, resumeReturns = null } = {}) {
+  const resumeCalls = [];
+  const cleanups = [];
+  const handlers = new Map();
+  const ctx = {
+    tools: { register: () => {} },
+    on: (name, fn) => { handlers.set(name, fn); return () => {}; },
+    effect: (fn) => { cleanups.push(fn()); },
+    agents: {
+      get: (id) => (live && id === live.id ? live : undefined),
+      resume: async ({ resumeSessionId }) => {
+        resumeCalls.push(resumeSessionId);
+        if (resumeFails) throw new Error('会话文件不在了（测试构造）');
+        return { agent: resumeReturns ?? makeAgent(resumeSessionId), dispose: () => {} };
+      },
+    },
+  };
+  return { ctx, resumeCalls, cleanups, handlers };
+}
+
+const settle = () => new Promise((r) => realSetInterval(r, 60)); // 等 fire() 里的 await 走完
+const msgsOf = (a) => a.sent.map((m) => m.content?.[0]?.text ?? '');
+
+try {
+  globalThis.Date = FakeDate;
+
+  // ── 4a. 到点 + 会话活着 ──
+  setClock('2026-10-12T21:59:30');
+  const alive = makeAgent('sess-alive');
+  const { ctx, resumeCalls, cleanups } = makeCtx({ live: alive });
+  apply(ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-alive' });
+
+  ok(typeof tick === 'function', 'apply() 注册了定时器（ctx.effect 里起了 interval）');
+  ok(cleanups.length === 1 && typeof cleanups[0] === 'function',
+    'ctx.effect 的返回值是清理函数（卸载插件不会留孤儿 interval）');
+
+  tick();
+  await settle();
+  ok(alive.sent.length === 0, '21:59 敲 tick：什么都没塞');
+
+  setClock('2026-10-12T22:00:10');
+  tick();
+  await settle();
+  ok(alive.sent.length === 1, '22:00 敲 tick：塞了一条', `实际 ${alive.sent.length} 条`);
+  ok(resumeCalls.length === 0, '会话本来就活着 → 没去唤醒（resume 不该被调用）');
+  ok(/写日记/.test(msgsOf(alive)[0]), '塞的是日记提示词', JSON.stringify(msgsOf(alive)[0].slice(0, 30)));
+  ok(!/必须|一定要/.test(msgsOf(alive)[0]), '提示词里没有硬性要求');
+
+  // ⚠️ 这条是防"回声污染"的关键：source.kind 不是 plugin 的话，
+  // 这句"该写日记了"会被写回逻辑当成**用户说的话**记进记忆库。
+  const src = alive.sent[0].source;
+  ok(src?.kind === 'plugin', 'source.kind = plugin（否则写回会把它当成用户的话）',
+    JSON.stringify(src));
+  ok(src?.plugin === 'persona-memory', 'source.plugin 是插件自己的名字', String(src?.plugin));
+
+  // ── 4b. 同一天不再重复 ──
+  setClock('2026-10-12T22:00:40');
+  tick();
+  await settle();
+  ok(alive.sent.length === 1, '同一分钟内再敲：没有重复塞');
+  setClock('2026-10-12T23:50:00');
+  tick();
+  await settle();
+  ok(alive.sent.length === 1, '当天晚些时候再敲：仍然只有一条（一天一次）');
+
+  // ── 4c. 真正的核心：会话是冷的，插件自己叫醒它 ──
+  //
+  // 这正是这个方案比 dsh-schedule 强的地方：schedule 的提醒是会话本地的，
+  // DSH 一重启那个会话就 cold、提醒永远逾期等人来开；这里自己 resume。
+  setClock('2026-10-13T22:37:00'); // 顺便验"错过 22:00 那一分钟也能补"
+  const cold = makeAgent('sess-cold');
+  const c2 = makeCtx({ live: null, resumeReturns: cold }); // get 必然落空
+  apply(c2.ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-cold' });
+  const tick2 = tick;
+  tick2();
+  await settle();
+  ok(c2.resumeCalls[0] === 'sess-cold', 'get 落空 → 按配置的 id 去 resume', String(c2.resumeCalls[0]));
+  ok(cold.sent.length === 1, '唤醒之后照样把提示词塞进去了', `实际 ${cold.sent.length} 条`);
+  ok(cold.sent[0]?.source?.kind === 'plugin', '唤醒路径塞的消息同样带 plugin 标记');
+
+  // ── 4d. 唤醒失败不能炸，也不能刷屏 ──
+  let threw = null;
+  const bad = makeCtx({ resumeFails: true });
+  apply(bad.ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-gone' });
+  const tick3 = tick;
+  setClock('2026-10-14T22:00:05');
+  try { tick3(); await settle(); } catch (e) { threw = e; }
+  ok(threw === null, 'resume 抛错时定时器不炸（tick 是同步回调，抛出去会打断 interval）',
+    threw ? String(threw) : '');
+  ok(bad.resumeCalls.length === 1, '失败后当天不再反复重试', `试了 ${bad.resumeCalls.length} 次`);
+
+  // ── 4e. 还没人聊过 → **不算数**，等有人聊天再补 ──
+  //
+  // ⚠️ 这条是自测成败的关键：DSH 刚重启、还没人说话的时候如果就把"今天"的名额用掉，
+  // 之后一整天都不会再触发 —— 用户看到的现象和"定时器根本没生效"一模一样。
+  const later = makeAgent('sess-later');
+  const nt = makeCtx({ live: later });
+  apply(nt.ctx, { diaryEnabled: true, diaryAt: '22:00', injectEnabled: false }); // 不指定会话 id
+  const tickNT = tick;
+  setClock('2026-10-15T22:00:05');
+  let threw4 = null;
+  try { tickNT(); await settle(); } catch (e) { threw4 = e; }
+  ok(threw4 === null, '没有目标会话时不抛错');
+  ok(nt.resumeCalls.length === 0, '没有目标会话时不去 resume 一个空 id', String(nt.resumeCalls.length));
+  ok(later.sent.length === 0, '没有目标会话时不塞任何东西');
+
+  setClock('2026-10-15T22:00:35'); tickNT(); await settle();
+  setClock('2026-10-15T22:01:05'); tickNT(); await settle();
+  ok(later.sent.length === 0, '持续没有目标会话 → 一直不塞');
+
+  // 现在有人说话了：pre-step 钩子会记下这个会话
+  //（injectEnabled: false → 钩子在取记忆之前就返回，不联网）
+  const preStep = nt.handlers.get('agent/pre-step');
+  ok(typeof preStep === 'function', 'apply() 挂了 agent/pre-step 钩子（靠它记最近活跃会话）');
+  await preStep({ agent: later, turn: 1, step: 0 }, async () => ({ messages: [] }));
+
+  setClock('2026-10-15T22:01:35');
+  tickNT();
+  await settle();
+  ok(later.sent.length === 1, '有人聊过之后立刻补上（名额确实没被提前用掉）',
+    `实际 ${later.sent.length} 条`);
+
+  setClock('2026-10-15T23:00:00'); tickNT(); await settle();
+  ok(later.sent.length === 1, '补上之后当天不再重复');
+
+  // ── 4f. 开关关着 → 根本不注册 ──
+  tick = null;
+  apply(makeCtx().ctx, { diaryEnabled: false, diaryAt: '22:00' });
+  ok(tick === null, 'diaryEnabled: false 时连 interval 都不起');
+} finally {
+  globalThis.Date = RealDate;
+  globalThis.setInterval = realSetInterval;
+  globalThis.clearInterval = realClearInterval;
+  // 清掉可能残留的真 interval（正常不该有：全被 patch 拦下来了）
+  if (cleared < 0) realSetInterval(() => {}, 1e9);
+}
+
+console.log(`\n${fail === 0 ? '✅ 全过' : '❌ 有失败'}：${pass} 通过 / ${fail} 失败`);
+process.exit(fail === 0 ? 0 : 1);
