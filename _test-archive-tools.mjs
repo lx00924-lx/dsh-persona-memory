@@ -33,12 +33,19 @@ ok(tools.has('archive_append'), '注册了 archive_append');
 ok(tools.has('archive_remove'), '注册了 archive_remove');
 ok(tools.has('archive_replace'), '注册了 archive_replace');
 ok(tools.has('archive_read'), '注册了 archive_read');
-ok(tools.size === 5, '一共 5 个工具', `实际 ${tools.size} 个：${[...tools.keys()].join(', ')}`);
+ok(tools.has('memory_read'), '注册了 memory_read（读被裁掉的全文）');
+ok(tools.has('diary_write'), '注册了 diary_write（按天写日记，不用给锚点）');
+ok(tools.has('diary_read'), '注册了 diary_read');
+ok(tools.size === 8, '一共 8 个工具', `实际 ${tools.size} 个：${[...tools.keys()].join(', ')}`);
 
 const append = tools.get('archive_append');
 const remove = tools.get('archive_remove');
 const replace = tools.get('archive_replace');
 const read = tools.get('archive_read');
+const search = tools.get('memory_search');
+const memoryRead = tools.get('memory_read');
+const diaryWrite = tools.get('diary_write');
+const diaryRead = tools.get('diary_read');
 
 console.log('\n════ 2. 工具定义的形状（模型看不看得懂） ════');
 // ⚠️ defineTool 会把简写的 parameters **规范化成 JSON Schema**：
@@ -179,6 +186,91 @@ if (!files.length) {
     }
     const still = await fs.stat(tmpPath).then(() => true).catch(() => false);
     ok(!still, '临时文件已清理');
+  }
+}
+
+console.log('\n════ 7. memory_read：把被裁掉的全文读回来 ════');
+{
+  // 只读，不写。先拿一条真的长记忆试试
+  const found = await search.execute({ query: '日记', limit: 5 }, {});
+  ok(Array.isArray(found.results) && found.results.length > 0, '先搜到几条',
+    `${found.results.length} 条`);
+  const idm = /^\- \[#(\d+) /.exec(found.results[0]);
+  ok(idm !== null, '结果行开头能解析出 id', found.results[0].slice(0, 24));
+
+  if (idm) {
+    const rid = Number(idm[1]);
+    const got = await memoryRead.execute({ id: rid }, {});
+    ok(got.found === true, 'memory_read 读得到全文', `#${rid}，${got.text.length} 字`);
+    ok(got.text.length >= found.results[0].length,
+      '全文不短于搜索结果里那行（裁剪确实是"裁"，不是"错"）',
+      `${got.text.length} vs ${found.results[0].length}`);
+  }
+  const miss = await memoryRead.execute({ id: 99999999 }, {});
+  ok(miss.found === false, '读不存在的 id → found:false（不抛）', miss.text.slice(0, 24));
+  // ⚠️ 类型不对时是**框架层**先抛 `ToolArgsError`（defineTool 会校验 parameters），
+  // 根本轮不到 execute —— 所以这里断言"会抛"，而不是断言返回 found:false
+  //（第一版按后者写，测试直接崩在 dsh-tools 里）。
+  let threw = null;
+  try {
+    await memoryRead.execute({ id: 'abc' }, {});
+  } catch (e) {
+    threw = e;
+  }
+  ok(threw !== null, 'id 传字符串 → 框架层就挡住（不是静默当成 0）',
+    threw ? String(threw.code || threw.message).slice(0, 30) : '没抛');
+}
+
+console.log('\n════ 8. diary_write / diary_read：按天写读，不用给锚点 ════');
+{
+  // ⚠️ `diary_read` 用的是**新加的**端点（GET /diary/day、GET /diary/index）。
+  // 记忆服务没重启的话它一律报"记忆库没响应"，看起来像插件坏了 ——
+  // 其实只是服务端还跑着旧代码。所以先探一下，没有就**明说没测**，
+  // 而不是丢一个误导性的失败出来（这一节失败过一次，就是重启前的样子）。
+  const probe = await fetch(`${MEM}/diary/index`).then((r) => r.ok).catch(() => false);
+  if (!probe) {
+    console.log('  ⏭️  这一节**没测**：记忆服务还是旧代码（没有 /diary/index）。');
+    console.log('     → 重启记忆服务后再跑一次（diary_write 用的 POST /diary/day 是旧端点，所以它照常通过）。');
+  } else {
+    // ⚠️ 用 2099 年的临时天 —— 写完**必须删掉**（连月份文件一起），
+    //    否则用户的日记目录里会留下一条测试数据，而那是角色自己的地方。
+    const DAY = '2099-07-04';
+    try {
+      const w1 = await diaryWrite.execute({ day: DAY, text: '- 测试写的第一条' }, {});
+      ok(w1.ok === true, 'diary_write 写进去了', `${w1.day} ${w1.action}`);
+      ok(w1.action === 'created', '第一次是 created', w1.action);
+
+      const r1 = await diaryRead.execute({ day: DAY }, {});
+      ok(r1.found === true && r1.text.includes('测试写的第一条'), 'diary_read 读得回来',
+        r1.text.slice(0, 40));
+
+      const w2 = await diaryWrite.execute({ day: DAY, text: '- 改成第二条' }, {});
+      ok(w2.action === 'updated', '再写同一天是 updated（不是又加一条）', w2.action);
+      const r2 = await diaryRead.execute({ day: DAY }, {});
+      ok(r2.text.includes('改成第二条') && !r2.text.includes('第一条'),
+        '读到的是新内容，旧内容没了');
+
+      // 不给 day → 只列有哪些天，**不含正文**
+      const idx = await diaryRead.execute({}, {});
+      ok(idx.found === true, '不给 day 时返回索引', idx.text.slice(0, 40));
+      ok(!idx.text.includes('改成第二条'), '索引里**没有正文**（只列天）');
+      ok(idx.text.includes(DAY), '索引里有刚写的那天', DAY);
+
+      // ⚠️⚠️ 这一段**只准碰 2099 那个临时天**。
+      // 第一版这里写了 `diaryWrite.execute({ text: '' })`（不传 day）——
+      // 那等于"**删掉今天**"，而且打的是真服务、真日记目录：跑一次就把用户今天的日记删了。
+      // 任何"不传 day / 传非法 day 但带空 text"的用例都是这个形状，一律不许写。
+      const weird = await diaryWrite.execute({ day: '../../etc/passwd', text: '- x' }, {});
+      ok(weird.ok === false, '非法 day → **拒绝执行**（不静默写到今天去）', weird.action);
+      const stillThere = await diaryRead.execute({ day: DAY }, {});
+      ok(stillThere.found === true, '被拒之后，原来那天一个字没动');
+    } finally {
+      const cleanup = await diaryWrite.execute({ day: DAY, text: '' }, {});
+      ok(cleanup.action === 'removed' || cleanup.action === 'deleted',
+        '★临时那天已删除（测试不留垃圾）', cleanup.action);
+      const after = await diaryRead.execute({ day: DAY }, {});
+      ok(after.found === false, '删干净了（读回来是"还没有日记"）');
+    }
   }
 }
 

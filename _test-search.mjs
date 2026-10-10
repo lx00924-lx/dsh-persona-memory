@@ -24,10 +24,10 @@ console.log('════ 1. clampLimit（别让模型把上下文塞爆） ═�
 console.log('\n════ 2. renderHit（渲染成一行） ════');
 {
   const line = renderHit({
-    id: 1, kind: 'fact', ts: '2026-10-09 09:37:16',
+    id: 1, kind: 'fact', ts: '2026-10-09 09:37:16', tokens: 20,
     content: '用户养了一只叫「锅贴」的橘猫',
   });
-  ok(line === '- (2026-10-09 09:37 事实) 用户养了一只叫「锅贴」的橘猫', '格式正确', line);
+  ok(line === '- [#1 2026-10-09 09:37 事实] 用户养了一只叫「锅贴」的橘猫', '格式正确', line);
   ok(line.includes('09:37'), '★时间给到分钟（注入那边只到天）');
   const ev = renderHit({ id: 2, kind: 'promise', ts: '2026-10-08 21:00:00', content: '答应过 x' });
   ok(ev.includes('承诺'), '类型译成中文');
@@ -35,6 +35,40 @@ console.log('\n════ 2. renderHit（渲染成一行） ════');
   ok(unknown.includes('weird'), '未知类型原样显示（不崩）');
   const multi = renderHit({ id: 4, kind: 'event', ts: '2026-10-09 10:00:00', content: 'a\nb\n\nc' });
   ok(!multi.includes('\n'), '内容里的换行被压平（保证一行一条）', JSON.stringify(multi));
+
+  // ⚠️ id 必须出现：太长的条目会被裁，没有 id 就**再也读不回全文**了
+  ok(/^\- \[#\d+ /.test(line), '开头带 [#id]（被裁之后靠它去 memory_read 读全文）', line.slice(0, 20));
+}
+
+console.log('\n════ 2b. 长条被裁成摘要，短条原样给 ════');
+{
+  // 写回格式是「用户说：…\n角色回答：…」（见 renderTurn）
+  const longFlow = {
+    id: 9, kind: 'event', ts: '2026-10-11 06:42:04', tokens: 534, source: 'dsh:persona',
+    content: '用户说：' + '这是一句很长的用户提问，'.repeat(8) + '\n角色回答：' +
+      '这是一段很长的回答，'.repeat(20),
+  };
+  const cut = renderHit(longFlow);
+  // ⚠️ 阈值别写太死：裁完大约是「60 字问题 + 40 字回答 + 一行前缀」≈ 130 字，
+  // 而这跟造的数据多长无关 —— 所以要跟**原文**比，不是跟固定值比。
+  // 第一版写 `< content.length / 3` 在短测试数据上假失败了（132 vs 306）。
+  ok(cut.length < longFlow.content.length / 2, '流水层被裁短了',
+     `${cut.length} vs ${longFlow.content.length}`);
+  ok(cut.includes('→'), '裁成「用户说了什么 → 回答的开头」的形状', cut.slice(0, 60));
+  ok(cut.includes('这是一句很长的用户提问'), '用户问了什么**保留**（那是这条记忆的索引）');
+  ok(cut.includes('…'), '裁掉的地方有省略号（让人知道这不全）');
+  ok(/^\- \[#9 /.test(cut), '裁过的也带 id');
+
+  const short = {
+    id: 10, kind: 'fact', ts: '2026-10-09 09:37:16', tokens: 33, source: 'compressed',
+    content: '用户养了一只叫「锅贴」的橘猫',
+  };
+  ok(renderHit(short) === '- [#10 2026-10-09 09:37 事实] 用户养了一只叫「锅贴」的橘猫',
+     '短条（结论层）原样给全文，一个字不裁');
+
+  // 没有 tokens 字段（老服务）→ 一律当短的，给全文（安全侧）
+  const noTok = renderHit({ id: 11, kind: 'event', ts: '2026-10-09 09:37:16', content: 'x' });
+  ok(noTok.endsWith('x'), '没有 tokens 字段时不裁（谨慎优先，宁可多占也不丢）');
 }
 
 console.log('\n════ 3. searchMemory 真连记忆库 ════');
@@ -42,7 +76,7 @@ console.log('\n════ 3. searchMemory 真连记忆库 ════');
   const all = await searchMemory(cfg, { limit: 5 }, null);
   ok(Array.isArray(all.results), '返回结构正确');
   ok(all.count <= 5, `limit=5 生效（拿到 ${all.count} 条）`);
-  ok(all.results.every((r) => r.startsWith('- (')), '每条都是「- (时间 类型) 内容」格式');
+  ok(all.results.every((r) => /^\- \[#\d+ /.test(r)), '每条都是「- [#id 时间 类型] 内容」格式');
 
   const cat = await searchMemory(cfg, { query: '锅贴', limit: 5 }, null);
   ok(cat.count > 0, '关键词「锅贴」搜得到', `${cat.count} 条`);
