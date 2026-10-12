@@ -8,7 +8,7 @@
 // 跑法：node _test-diary-timer.mjs
 // ⚠️ 全程**不联网、不碰记忆库、不碰真档案**：假 ctx + 假 agent，只验定时器自己。
 
-import { apply, resolveConfig, localDay, localHm, shouldFireDiary, diaryTargetDay } from './lib/index.js';
+import { apply, resolveConfig, localDay, localHm, shouldFireDiary, diaryTargetDay, fetchDiaryDays } from './lib/index.js';
 
 let pass = 0, fail = 0;
 const ok = (cond, label, detail = '') => {
@@ -138,6 +138,55 @@ console.log('\n════ 3.1 凌晨触发该写哪一天 ════');
   ok(shouldFireDiary(D, at('2026-10-13T00:01:00'), '2026-10-11') === true, '到了第二天凌晨 → 响（写 10-12）');
 }
 
+// ════════ 3.2 重启不重复问（fetchDiaryDays） ════════
+//
+// ⚠️ 2026-10-12 加。`firedDay` 只在内存里，DSH 一重启就清空；而重启时早过了
+// `diaryAt`，`shouldFireDiary` 又是 `>=`（补写语义）—— 于是**每次重启都补发一次**。
+// 用户当天重启两回就收了两条"该写日记了"，看着像这提醒自己冒出来。
+// 修法：启动时读一次库，把已经写过日记的天填进 `firedDay`。
+console.log('\n════ 3.2 重启后用库里的日记判断，不重复问 ════');
+{
+  const at = (s) => new Date(s);
+  const D = { diaryAt: '00:01' };
+
+  ok(localDay(at('2026-10-12T13:00:00')) === '2026-10-12', 'localDay 用本地日期（不是 UTC 的 toISOString）');
+
+  // 记忆库没配 → 空集合（宁可多问一次，也不要因为没配就整天不问）
+  const empty = await fetchDiaryDays({ memoryUrl: '', timeoutMs: 1000 });
+  ok(empty instanceof Set && empty.size === 0, 'memoryUrl 为空 → 返回空集合');
+
+  // 连不上 → 也是空集合，不能抛
+  const dead = await fetchDiaryDays({ memoryUrl: 'http://127.0.0.1:1', timeoutMs: 800 });
+  ok(dead instanceof Set && dead.size === 0, '记忆库连不上 → 空集合（不抛异常）');
+
+  // 真库（起了才验）—— 顺便把索引格式钉一下：results[].day
+  const real = await fetchDiaryDays({ memoryUrl: 'http://127.0.0.1:8787', timeoutMs: 3000 });
+  if (real.size > 0) {
+    ok(real.has('2026-10-12'), '真库索引解析出 2026-10-12（results[].day 的格式没变）', [...real].join(','));
+    ok([...real].every((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)), '解析出来的全是日期，没混进别的东西');
+  } else {
+    console.log('  skip  记忆库没起，跳过真库那条（空集合这个行为上面已验）');
+  }
+
+  // ★ 这一节的核心：把两半拼起来看"重启后会不会重复问"
+  const already = new Set(['2026-10-10', '2026-10-11', '2026-10-12']);
+  const target = diaryTargetDay(at('2026-10-12T13:00:00'), D.diaryAt);
+  ok(target === '2026-10-12', '13:00 补发 → 目标天是今天');
+  let firedDay = already.has(target) ? target : '';
+  ok(firedDay === '2026-10-12', '库里已有这天的日记 → firedDay 填上');
+  ok(shouldFireDiary(D, at('2026-10-12T13:00:00'), firedDay) === false,
+    '★ 库里写过 → 重启后不再补发（这就是修的那个毛病）');
+  ok(shouldFireDiary(D, at('2026-10-12T13:00:00'), '') === true,
+    '库里没有 → 照旧补发（修过头会漏写，这条挡着）');
+
+  // 凌晨那次：库里有"昨天"，00:01 也不该重复问
+  let fired2 = already.has(diaryTargetDay(at('2026-10-13T00:01:00'), D.diaryAt)) ? '2026-10-12' : '';
+  ok(fired2 === '2026-10-12',
+    '★ 凌晨目标天是昨天，库里写过也认得出来',
+    diaryTargetDay(at('2026-10-13T00:01:00'), D.diaryAt));
+  ok(shouldFireDiary(D, at('2026-10-13T00:01:00'), fired2) === false, '★ 00:01 也不重复问昨天');
+}
+
 // ════════ 4. 端到端：驱动**真实**的定时器（假 ctx + 假 agent） ════════
 //
 // 前面 1–3 只验了零件。这一段把 apply() 真的跑起来，patch 全局时钟和 setInterval，
@@ -190,11 +239,22 @@ function makeCtx({ live = null, resumeFails = false, resumeReturns = null } = {}
 const settle = () => new Promise((r) => realSetInterval(r, 60)); // 等 fire() 里的 await 走完
 const msgsOf = (a) => a.sent.map((m) => m.content?.[0]?.text ?? '');
 
+/**
+ * 每次 `apply()` 之后的第一下 tick 是**初始化**（读一次库看哪些天写过日记），
+ * 它不判断、也不塞东西。测试里得先把它敲掉，之后敲的才是真正被验的那次判断。
+ */
+const initTick = async (t = tick) => { t(); await settle(); };
+
 try {
   globalThis.Date = FakeDate;
 
   // ── 4a. 到点 + 会话活着 ──
-  setClock('2026-10-12T21:59:30');
+  //
+  // ⚠️ 这里刻意用 **2026-11-15**（而不是"今天"）：
+  // 启动时会读一次库，把库里**已有日记的天**填进 `firedDay`（见 3.2）。
+  // 用今天测的话，真库里已经有今天的日记 → 它按设计**不补发** → 这一节会假红。
+  // 挑一个库里不可能有的日子，测的才是"该响时响"这条本身。
+  setClock('2026-11-15T21:59:30');
   const alive = makeAgent('sess-alive');
   const { ctx, resumeCalls, cleanups } = makeCtx({ live: alive });
   apply(ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-alive' });
@@ -203,11 +263,13 @@ try {
   ok(cleanups.length === 1 && typeof cleanups[0] === 'function',
     'ctx.effect 的返回值是清理函数（卸载插件不会留孤儿 interval）');
 
+  await initTick(); // 先走掉"读库"那一下（它不判断、不塞东西）
+
   tick();
   await settle();
   ok(alive.sent.length === 0, '21:59 敲 tick：什么都没塞');
 
-  setClock('2026-10-12T22:00:10');
+  setClock('2026-11-15T22:00:10');
   tick();
   await settle();
   ok(alive.sent.length === 1, '22:00 敲 tick：塞了一条', `实际 ${alive.sent.length} 条`);
@@ -234,11 +296,11 @@ try {
   ok(src?.plugin === 'persona-memory', 'source.plugin 是插件自己的名字', String(src?.plugin));
 
   // ── 4b. 同一天不再重复 ──
-  setClock('2026-10-12T22:00:40');
+  setClock('2026-11-15T22:00:40');
   tick();
   await settle();
   ok(alive.sent.length === 1, '同一分钟内再敲：没有重复塞');
-  setClock('2026-10-12T23:50:00');
+  setClock('2026-11-15T23:50:00');
   tick();
   await settle();
   ok(alive.sent.length === 1, '当天晚些时候再敲：仍然只有一条（一天一次）');
@@ -251,6 +313,7 @@ try {
   const cold = makeAgent('sess-cold');
   const c2 = makeCtx({ live: null, resumeReturns: cold }); // get 必然落空
   apply(c2.ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-cold' });
+  await initTick(); // 先把"读库"那一下走掉
   const tick2 = tick;
   tick2();
   await settle();
@@ -262,6 +325,7 @@ try {
   let threw = null;
   const bad = makeCtx({ resumeFails: true });
   apply(bad.ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-gone' });
+  await initTick(); // 先把"读库"那一下走掉
   const tick3 = tick;
   setClock('2026-10-14T22:00:05');
   try { tick3(); await settle(); } catch (e) { threw = e; }
@@ -276,6 +340,7 @@ try {
   const later = makeAgent('sess-later');
   const nt = makeCtx({ live: later });
   apply(nt.ctx, { diaryEnabled: true, diaryAt: '22:00', injectEnabled: false }); // 不指定会话 id
+  await initTick(); // 先把"读库"那一下走掉
   const tickNT = tick;
   setClock('2026-10-15T22:00:05');
   let threw4 = null;
