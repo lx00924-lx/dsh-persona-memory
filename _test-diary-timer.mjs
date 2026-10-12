@@ -8,7 +8,7 @@
 // 跑法：node _test-diary-timer.mjs
 // ⚠️ 全程**不联网、不碰记忆库、不碰真档案**：假 ctx + 假 agent，只验定时器自己。
 
-import { apply, resolveConfig, localDay, localHm, shouldFireDiary } from './lib/index.js';
+import { apply, resolveConfig, localDay, localHm, shouldFireDiary, diaryTargetDay } from './lib/index.js';
 
 let pass = 0, fail = 0;
 const ok = (cond, label, detail = '') => {
@@ -52,18 +52,18 @@ console.log('\n════ 2. resolveConfig 的日记配置 ════');
   ok(resolveConfig({}).diaryEnabled === false, '默认不开（不装好就自动写日记是越权）');
   ok(resolveConfig({ diaryEnabled: true }).diaryEnabled === true, '显式 true 才开');
   ok(resolveConfig({ diaryEnabled: 'yes' }).diaryEnabled === false, "只认布尔 true（'yes' 这种当没填）");
-  ok(resolveConfig({}).diaryAt === '22:00', '默认时间 22:00');
+  ok(resolveConfig({}).diaryAt === '00:01', '默认时间 00:01（给刚过完的那天收尾，见 diaryTargetDay）');
 
   // 格式归一
   ok(resolveConfig({ diaryAt: '9:05' }).diaryAt === '09:05', "'9:05' → '09:05'", resolveConfig({ diaryAt: '9:05' }).diaryAt);
   ok(resolveConfig({ diaryAt: ' 22:00 ' }).diaryAt === '22:00', '两侧空格被吃掉');
-  ok(resolveConfig({ diaryAt: '22:00:00' }).diaryAt === '22:00', '多写秒 → 回落默认值（不猜）');
-  ok(resolveConfig({ diaryAt: '乱写' }).diaryAt === '22:00', '垃圾值回落默认值，不抛');
-  ok(resolveConfig({ diaryAt: null }).diaryAt === '22:00', 'null 回落默认值');
+  ok(resolveConfig({ diaryAt: '22:00:00' }).diaryAt === '00:01', '多写秒 → 回落默认值（不猜）');
+  ok(resolveConfig({ diaryAt: '乱写' }).diaryAt === '00:01', '垃圾值回落默认值，不抛');
+  ok(resolveConfig({ diaryAt: null }).diaryAt === '00:01', 'null 回落默认值');
 
   // ⚠️ 范围校验 —— 只验格式的话这两个会"通过"然后永远不触发，且日志里毫无异常
-  ok(resolveConfig({ diaryAt: '25:00' }).diaryAt === '22:00', "'25:00' 越界 → 回落（不是永远不响的静默坑）");
-  ok(resolveConfig({ diaryAt: '9:99' }).diaryAt === '22:00', "'9:99' 分越界 → 回落");
+  ok(resolveConfig({ diaryAt: '25:00' }).diaryAt === '00:01', "'25:00' 越界 → 回落（不是永远不响的静默坑）");
+  ok(resolveConfig({ diaryAt: '9:99' }).diaryAt === '00:01', "'9:99' 分越界 → 回落");
   ok(resolveConfig({ diaryAt: '23:59' }).diaryAt === '23:59', '边界 23:59 收');
   ok(resolveConfig({ diaryAt: '00:00' }).diaryAt === '00:00', '边界 00:00 收');
 
@@ -97,6 +97,45 @@ console.log('\n════ 3. shouldFireDiary 什么时候该响 ════')
   ok('09:05' < '10:00' && '10:00' < '22:00' && '22:00' > '09:05', 'HH:MM 补零后字典序等于时间序');
   // 午夜整点的配置也要能被 >= 命中（00:00 是唯一"一整天都满足"的值）
   ok(shouldFireDiary({ diaryAt: '00:00' }, at('2026-10-12T00:00:30'), '') === true, '00:00 配置在零点响');
+}
+
+// ════════ 3.1 凌晨触发写**昨天**（diaryTargetDay） ════════
+//
+// ⚠️ 这一节是 2026-10-12 新加的。默认时间定在 00:01 = "给刚过完的那天收尾"，
+// 那一刻 `localDay()` 已经是新的一天 —— 不处理的话昨天一整天会被记到今天头上，
+// 而今天才刚开始、什么都没发生。
+console.log('\n════ 3.1 凌晨触发该写哪一天 ════');
+{
+  const at = (s) => new Date(s);
+  const D = { diaryAt: '00:01' };
+
+  ok(diaryTargetDay(at('2026-10-12T00:01:00'), D.diaryAt) === '2026-10-11',
+    '00:01 触发 → 写昨天', diaryTargetDay(at('2026-10-12T00:01:00'), D.diaryAt));
+  ok(diaryTargetDay(at('2026-10-12T00:00:30'), D.diaryAt) === '2026-10-11', '00:00 也一样是昨天');
+  ok(diaryTargetDay(at('2026-10-12T04:59:00'), D.diaryAt) === '2026-10-11', '凌晨 4:59 仍是昨天（窗口上界）');
+  ok(diaryTargetDay(at('2026-10-12T05:00:00'), D.diaryAt) === '2026-10-12', '5:00 起算今天（窗口外）');
+
+  // 白天补写：写"今天"才对 —— 用户说的"今天发生过什么"就是今天
+  ok(diaryTargetDay(at('2026-10-12T13:00:00'), D.diaryAt) === '2026-10-12',
+    '下午才补 → 写今天（不是昨天）');
+
+  // 配置在白天/晚上时，这个函数不该介入
+  ok(diaryTargetDay(at('2026-10-12T22:00:00'), '22:00') === '2026-10-12', '22:00 配置 → 写当天');
+  ok(diaryTargetDay(at('2026-10-12T02:00:00'), '22:00') === '2026-10-12',
+    '22:00 配置在凌晨也不改日子');
+
+  // 跨月/跨年边界：减一天不能靠字符串
+  ok(diaryTargetDay(at('2026-11-01T00:01:00'), D.diaryAt) === '2026-10-31', '跨月：11-01 凌晨 → 10-31',
+    diaryTargetDay(at('2026-11-01T00:01:00'), D.diaryAt));
+  ok(diaryTargetDay(at('2027-01-01T00:01:00'), D.diaryAt) === '2026-12-31', '跨年：01-01 凌晨 → 12-31',
+    diaryTargetDay(at('2027-01-01T00:01:00'), D.diaryAt));
+
+  // ⚠️ firedDay 必须按**目标天**记，否则 00:01 那半小时里每 30 秒重塞一次
+  ok(shouldFireDiary(D, at('2026-10-12T00:01:00'), '2026-10-11') === false,
+    '已按目标天记过 → 不重复塞（防空转循环）');
+  ok(shouldFireDiary(D, at('2026-10-12T00:01:00'), '2026-10-12') === true,
+    '若错记成 localDay 则会重塞 —— 这条说明为什么必须记目标天');
+  ok(shouldFireDiary(D, at('2026-10-13T00:01:00'), '2026-10-11') === true, '到了第二天凌晨 → 响（写 10-12）');
 }
 
 // ════════ 4. 端到端：驱动**真实**的定时器（假 ctx + 假 agent） ════════
