@@ -133,8 +133,12 @@ try {
     ok(await step(handlers, a) === 1, '★ 压缩后第一轮：**补注一份**');
     ok(await step(handlers, a) === 0, '补完之后继续不动');
 
+    // ⚠️ prune 是「工具结果修剪器」（dsh-compaction-tool-result-pruner）干的：
+    // 它只挑 `tool/result` 事件、替换的也只是 tool/result 节点，**碰不到 user/message**，
+    // 也就是碰不到我们的快照。而它跑得极频繁（本机一个会话 96 个 compaction 事件里
+    // 大部分是它）—— 认它 = 每修一次工具结果就白补一份 3.7 万字符。
     emit(handlers, s, { type: 'compaction/prune', data: {} });
-    ok(await step(handlers, a) === 1, 'prune（不生成摘要的修剪）同样要补');
+    ok(await step(handlers, a) === 0, 'prune（工具结果修剪）**不该**补 —— 它碰不到快照');
 
     // 事务括号不该被当成"折了东西"
     emit(handlers, s, { type: 'compaction/start', data: {} });
