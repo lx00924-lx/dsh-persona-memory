@@ -7,7 +7,7 @@ import {
   collectTurn, renderTurn, hasMemorySnapshot, textOf, stripSystemNoise,
   imageLineOf, imagesOfContent, imageTag, trimFlow, renderHit,
   memoryReadValue, imagePartOf,
-  syncImageToMedia, withMediaPath, mediaRelOf,
+  syncImageToMedia, withMediaPath, mediaRelOf, syncImagesInEvent,
 } from './lib/index.js';
 
 const MEM = 'http://127.0.0.1:8787';
@@ -331,6 +331,23 @@ console.log('\n════ 8. 图片镜像（记忆自足：db + data/media 就
   ok(v.images.length === 1 && v.images[0].attachmentId === `sha256:${HASH}`, '图块照旧');
   ok(!memoryReadValue({ id: 1, content: '没有图的记忆' }, true).text.includes('media/'),
     '没图的记忆不加那句');
+
+  // ── 实时镜像：收到消息那一刻就存，不等 turn/end 写回 ──
+  const imgEvent = {
+    type: 'user/message',
+    data: { content: [{ type: 'image', attachment: { attachmentId: `sha256:${HASH}` } }, { type: 'text', text: '看这张' }] },
+  };
+  ok(syncImagesInEvent(imgEvent, off).length === 0, 'mediaDir 关着 → 不动作（老配置一行不用改）');
+  ok(syncImagesInEvent(imgEvent, cfg).length === 1, '★ 收到带图消息就地同步一张', JSON.stringify(syncImagesInEvent(imgEvent, cfg)));
+  ok(syncImagesInEvent(imgEvent, cfg)[0] === `media/7f/${HASH}`, '返回的是相对路径');
+  // 幂等 + 同事件内去重（同一张图出现两次只报一次）
+  const dupEvent = { type: 'user/message', data: { content: [{ type: 'image', attachment: { attachmentId: `sha256:${HASH}` } }, { type: 'image', attachment: { attachmentId: `sha256:${HASH}` } }] } };
+  ok(syncImagesInEvent(dupEvent, cfg).length === 1, '同一事件里重复的同一张图只算一次');
+  ok(syncImagesInEvent({ type: 'user/message', data: { content: [{ type: 'text', text: '纯文字' }] } }, cfg).length === 0,
+    '纯文字消息 → 空');
+  ok(syncImagesInEvent({ type: 'user/message', data: {} }, cfg).length === 0, '没有 content → 空（不炸）');
+  ok(syncImagesInEvent(imgEvent, { mediaDir: MEDIA, attachmentDir: 'C:\\不存在' }).length === 0,
+    '附件库路径错 → 空（不抛、不影响对话）');
 }
 
 console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);
