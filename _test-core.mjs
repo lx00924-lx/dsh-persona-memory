@@ -1,7 +1,9 @@
 // 测 dsh-persona-memory 的核心逻辑（不启动 DSH，直接调导出的真实实现）
 import {
-  resolveConfig, fetchMemory, saveMemory,
+  resolveConfig, fetchMemory, saveMemory, clampLimit,
   collectTurn, renderTurn, hasMemorySnapshot, textOf, stripSystemNoise,
+  imageLineOf, imagesOfContent, imageTag, trimFlow, renderHit,
+  memoryReadValue, imagePartOf,
 } from './lib/index.js';
 
 const MEM = 'http://127.0.0.1:8787';
@@ -18,6 +20,24 @@ console.log('════ 1. resolveConfig ════');
   ok(d.budgetTokens === 2000, '默认预算 2000', String(d.budgetTokens));
   ok(d.injectEnabled === true && d.writeBack === true, '注入/写回默认开');
   ok(d.source === 'dsh:persona', 'source 与 ask_brain 区分开', d.source);
+  // 写回的原文一字不删（2026-10-13 从 800/20000 改成彻底不设上限）
+  ok(d.maxTurnChars === 0, '默认 maxTurnChars = 0（不截断）', String(d.maxTurnChars));
+  ok(resolveConfig({ maxTurnChars: 3000 }).maxTurnChars === 3000, '填正整数才真当上限');
+  ok(resolveConfig({ maxTurnChars: 800 }).maxTurnChars === 800, '想退回旧行为也能填回去');
+  ok(resolveConfig({ maxTurnChars: -5 }).maxTurnChars === 0, '负数 = 不限制');
+  ok(resolveConfig({ maxTurnChars: 0 }).maxTurnChars === 0, '显式写 0 = 不限制');
+  // 检索条数也不设上限（2026-10-13，和 maxTurnChars 同一个道理）
+  ok(d.searchMaxLimit === 0, '默认 searchMaxLimit = 0（不限制）', String(d.searchMaxLimit));
+  ok(resolveConfig({ searchMaxLimit: 60 }).searchMaxLimit === 60, '填正整数才是上限');
+  ok(resolveConfig({ searchMaxLimit: -1 }).searchMaxLimit === 0, '负数 = 不限制');
+  {
+    const noCap = resolveConfig({ searchLimit: 10, searchMaxLimit: 0 });
+    const capped = resolveConfig({ searchLimit: 10, searchMaxLimit: 30 });
+    ok(clampLimit(500, noCap) === 500, '★ 不限制时 limit=500 原样通过（没变成 0 条）');
+    ok(clampLimit(undefined, noCap) === 10, '不传 limit → 用默认值 10');
+    ok(clampLimit(500, capped) === 30, '★ 填了上限才夹住');
+    ok(clampLimit(undefined, capped) === 10, '不传 limit → 默认值（同样受上限约束）');
+  }
 
   const o = resolveConfig({ budgetTokens: '500', injectEnabled: false, memoryUrl: '  ' });
   ok(o.budgetTokens === 500, '字符串数字被转成数字', String(o.budgetTokens));
@@ -27,6 +47,8 @@ console.log('════ 1. resolveConfig ════');
   const bad = resolveConfig({ timeoutMs: -1, budgetTokens: 0, maxTurnChars: 'x' });
   ok(bad.timeoutMs === 5000 && bad.budgetTokens === 2000, '非法值回落默认',
     `timeout=${bad.timeoutMs} budget=${bad.budgetTokens}`);
+  ok(bad.maxTurnChars === 0, 'maxTurnChars 非法值 = 不限制（不是悄悄回落成某个数字）',
+    String(bad.maxTurnChars));
 }
 
 console.log('\n════ 2. textOf（两种事件结构 —— "角色回答丢失"的根因就在这） ════');
@@ -109,12 +131,91 @@ console.log('\n════ 4. collectTurn（假 agent，重点验过滤） ═�
   ok(collectTurn({}, 1) === null, '没有 session 时安全返回 null');
 }
 
+console.log('\n════ 4.5 collectTurn 收图片块（2026-10-13 加；漏了就等于"那天没发过图"） ════');
+{
+  const HASH = '555e5eb3457e260487ceea1fe16ec05d229693e797591180e00c6b89f50283ea';
+  const imgBlock = {
+    type: 'image',
+    attachment: { attachmentId: `sha256:${HASH}`, mediaType: 'image/jpeg', width: 1080, height: 2460, bytes: 261101 },
+  };
+
+  // ★ 只发图、不打字：text 是空串。图片块必须在 `if (!text) continue` 之前收，
+  //   否则恰恰是"最该记住有张图"的那一轮被整个跳过。
+  const only = {
+    0: { type: 'turn/start', data: { turn: 1 } },
+    1: { type: 'user/message', data: { content: [imgBlock], source: { kind: 'user' } } },
+    2: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '我看看' }] } } },
+  };
+  const t1 = collectTurn({ session: { seq: 3, eventAt: (s) => only[Number(s)] ?? null } }, 1);
+  ok(t1 !== null && Array.isArray(t1.images), '只发图那轮拿得到 turn（不是 null）');
+  ok(t1.images.length === 1 && t1.images[0].includes(HASH), '★ 图片块被收进来了（实测那条 10-11 13:38 的形状）');
+  ok(renderTurn(t1).startsWith('图片：'), '拼出来图片行在最前');
+
+  // 同一张图出现两次（多帧）只记一遍；内容寻址天然去重
+  const dup = {
+    0: { type: 'turn/start', data: { turn: 1 } },
+    1: { type: 'user/message', data: { content: [imgBlock] } },
+    2: { type: 'user/message', data: { content: [imgBlock] } },
+  };
+  ok(collectTurn({ session: { seq: 3, eventAt: (s) => dup[Number(s)] ?? null } }, 1).images.length === 1,
+    '同一张图不重复记');
+
+  // 助手消息里的图不收 —— 现在只有用户会发图，多收一层只会多一份噪声
+  const asstImg = {
+    0: { type: 'turn/start', data: { turn: 1 } },
+    1: { type: 'assistant/message', data: { message: { content: [imgBlock, { type: 'text', text: 'x' }] } } },
+  };
+  ok(collectTurn({ session: { seq: 2, eventAt: (s) => asstImg[Number(s)] ?? null } }, 1).images.length === 0,
+    '助手消息里的图块不收（只记用户发的）');
+
+  // 没图的轮次不能凭空多出 images
+  const plain = {
+    0: { type: 'turn/start', data: { turn: 1 } },
+    1: { type: 'user/message', data: { content: '纯文字' } },
+  };
+  ok(collectTurn({ session: { seq: 2, eventAt: (s) => plain[Number(s)] ?? null } }, 1).images.length === 0,
+    '纯文字轮次 images 为空（回归：老行为不变）');
+}
+
 console.log('\n════ 5. renderTurn ════');
 {
   const s = renderTurn({ users: ['我问了'], assistants: ['它答了'] });
   ok(s.includes('用户说：我问了') && s.includes('角色回答：它答了'), '格式正确');
   const s2 = renderTurn({ users: ['只有用户'], assistants: [] });
   ok(s2 === '用户说：只有用户', '只有用户时不留空行', JSON.stringify(s2));
+
+  // ── 图片占位符：跟文字一起进 content 的那行「图片：…」（2026-10-13 加）──
+  const HASH = '555e5eb3457e260487ceea1fe16ec05d229693e797591180e00c6b89f50283ea';
+  const imgLine = imageLineOf({
+    type: 'image',
+    attachment: { attachmentId: `sha256:${HASH}`, mediaType: 'image/jpeg', width: 1080, height: 2460, bytes: 261101 },
+  });
+  ok(imgLine === `图片：${HASH} 无文件名 1080x2460 image/jpeg 261101字节`,
+    '占位符格式：哈希写全（模型要靠它拼磁盘路径）+ 尺寸 + 类型', imgLine.slice(0, 42) + '…');
+  ok(!imgLine.includes('sha256'), '不带 sha256: 前缀（磁盘路径上没有它）');
+  ok(imageLineOf({ attachment: {} }) === '' && imageLineOf(null) === '',
+    '没有 attachmentId 就不记（宁可少一行，也不记个假指针）');
+
+  const got = imagesOfContent(`${imgLine}\n用户说：x`);
+  ok(got.length === 1 && got[0].hash.length === 64, '★ 反解出来的哈希正好 64 位', `${got[0]?.hash.length} 位`);
+  ok(imagesOfContent('没图的正文').length === 0, '没图 → 空');
+
+  const long = `${imgLine}\n用户说：${'问'.repeat(200)}\n角色回答：${'答'.repeat(400)}`;
+  const trimmed = trimFlow(long);
+  ok(trimmed.startsWith('[图] '), '★ 超长条目被裁时，图片标记活着（排在行首）', trimmed.slice(0, 8));
+  ok(!trimmed.includes(HASH.slice(0, 20)), '裁切后不塞完整哈希（省 token，要哈希就 memory_read）');
+  const hit = renderHit({ id: 469, ts: '2026-10-11 13:41', kind: 'event', tokens: 500, content: long });
+  ok(hit.startsWith('- [#469 2026-10-11 13:41 事件] [图]'), '★ 检索结果行首就看得见"有图"');
+  ok((hit.match(/\[图\]/g) ?? []).length === 1, '★ 图标记只出现一次（renderHit 与 trimFlow 不能各加一遍）');
+
+  const named = imageLineOf({ attachment: { attachmentId: 'sha256:' + HASH, mediaType: 'image/png', width: 10, height: 20, bytes: 30, name: '截图.png' } });
+  ok(imageTag(named) === '[图 截图.png]', '短条目的图标记带文件名（FTS 的语义标签）', imageTag(named));
+  ok(imageTag(imgLine) === '[图]', '没有文件名就不硬编一个');
+
+  const withImg = renderTurn({ users: ['看看这张'], assistants: ['嗯'], images: [imgLine] });
+  ok(withImg.startsWith(`图片：${HASH}`), '★ 图片行排在正文最前面（放后面会被字数上限和裁切吃掉）');
+  ok(renderTurn({ users: [], assistants: [], images: [imgLine] }) === imgLine,
+    '★ 只发图不打字的那轮也写得进去');
 }
 
 console.log('\n════ 6. 真连记忆库 ════');
@@ -151,6 +252,36 @@ console.log('\n════ 6. 真连记忆库 ════');
     const back = await fetch(`${MEM}/memory/${mid}`);
     ok(back.status === 404, '确认删干净了', `再取 → HTTP ${back.status}`);
   }
+}
+
+console.log('\n════ 7. memory_read 取值（带图那条要能把图块交出去） ════');
+{
+  const HASH = '555e5eb3457e260487ceea1fe16ec05d229693e797591180e00c6b89f50283ea';
+  const imgLine = `图片：${HASH} 无文件名 1080x2460 image/jpeg 261101字节`;
+  const hash2 = 'a'.repeat(64);
+
+  const v = memoryReadValue(
+    { id: 814, ts: '2026-10-13 21:08', kind: 'event', source: 'dsh:persona', content: `${imgLine}\n用户说：帮我看看\n角色回答：嗯` },
+    true,
+  );
+  ok(v.found === true && v.text.includes('用户说：帮我看看'), '正文照旧原样返回（回归）');
+  ok(v.images.length === 1, '★ 交出一个图片块', JSON.stringify(v.images[0]).slice(0, 80));
+  ok(v.images[0].attachmentId === `sha256:${HASH}`, '★ attachmentId 带 sha256: 前缀（宿主认这个形状）');
+  ok(v.images[0].width === 1080 && v.images[0].height === 2460 && v.images[0].bytes === 261101,
+    '尺寸与字节数拆回来了（不用读图就能判断值不值得读）');
+  ok(v.images[0].mediaType === 'image/jpeg', 'mediaType 拆回来了', v.images[0].mediaType);
+  ok(!('name' in v.images[0]), '「无文件名」不编一个假文件名');
+
+  const v2 = memoryReadValue({ id: 5, content: `图片：${hash2} 截图.png 10x20 image/png 30字节\n用户说：x` }, true);
+  ok(v2.images[0].name === '截图.png', '有文件名就带上', v2.images[0].name);
+
+  const multi = memoryReadValue({ id: 9, content: `图片：${HASH} a.png 1x1 image/png 1字节\n图片：${hash2} b.png 2x2 image/png 2字节` }, true);
+  ok(multi.images.length === 1, '★ 多图只回第一张（一张图 1000+ tokens，全回会把窗口吃干净）');
+
+  ok(memoryReadValue({ id: 6, content: '普通文字记忆' }, true).images.length === 0, '没图 → 空数组');
+  ok(memoryReadValue({ id: 7, content: `图片：${HASH} x.png 1x1 image/png 1字节` }, false).images.length === 0,
+    'imageNote 关掉时连图块都不解析（那是开关的意义）');
+  ok(imagePartOf('图片：这不是哈希 无文件名 1x1 image/png 1字节') === null, '哈希不合法 → null（不构造假附件）');
 }
 
 console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);

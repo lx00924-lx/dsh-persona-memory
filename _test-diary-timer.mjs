@@ -309,10 +309,21 @@ try {
   //
   // 这正是这个方案比 dsh-schedule 强的地方：schedule 的提醒是会话本地的，
   // DSH 一重启那个会话就 cold、提醒永远逾期等人来开；这里自己 resume。
+  //
+  // ⚠️ 4c/4d/4e 把 memoryUrl 指到**连不上**的地址（2026-10-13 修）：
+  //    `initTick()` 会真读一次库，把"已经写过日记的天"填进 `firedDay`，而这几节的
+  //    时钟用的是「今天 / 明天 / 后天」—— 于是**那天真写过日记之后它们就会红**
+  //    （2026-10-13 就是这么挂的：10-13 一写日记，4c 三条立即失败，接着 10-14、
+  //    10-15 会依次爆）。连不上 → `fetchDiaryDays` 返回空集合 → 不预填 `firedDay`，
+  //    正好是这几节要的前提，而且**永远稳定**。
+  //    读库这件事在 3.2 节单独验（那边用的是固定的 10-12），这里不需要它真。
   setClock('2026-10-13T22:37:00'); // 顺便验"错过 22:00 那一分钟也能补"
   const cold = makeAgent('sess-cold');
   const c2 = makeCtx({ live: null, resumeReturns: cold }); // get 必然落空
-  apply(c2.ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-cold' });
+  apply(c2.ctx, {
+    diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-cold',
+    memoryUrl: 'http://127.0.0.1:1', // 连不上 → 不读库（见上面的 ⚠️）
+  });
   await initTick(); // 先把"读库"那一下走掉
   const tick2 = tick;
   tick2();
@@ -324,7 +335,10 @@ try {
   // ── 4d. 唤醒失败不能炸，也不能刷屏 ──
   let threw = null;
   const bad = makeCtx({ resumeFails: true });
-  apply(bad.ctx, { diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-gone' });
+  apply(bad.ctx, {
+    diaryEnabled: true, diaryAt: '22:00', diarySessionId: 'sess-gone',
+    memoryUrl: 'http://127.0.0.1:1', // 同上：别让真库的日记状态影响这几节
+  });
   await initTick(); // 先把"读库"那一下走掉
   const tick3 = tick;
   setClock('2026-10-14T22:00:05');
@@ -339,7 +353,10 @@ try {
   // 之后一整天都不会再触发 —— 用户看到的现象和"定时器根本没生效"一模一样。
   const later = makeAgent('sess-later');
   const nt = makeCtx({ live: later });
-  apply(nt.ctx, { diaryEnabled: true, diaryAt: '22:00', injectEnabled: false }); // 不指定会话 id
+  apply(nt.ctx, {
+    diaryEnabled: true, diaryAt: '22:00', injectEnabled: false, // 不指定会话 id
+    memoryUrl: 'http://127.0.0.1:1', // 同上：别让真库的日记状态影响这几节
+  });
   await initTick(); // 先把"读库"那一下走掉
   const tickNT = tick;
   setClock('2026-10-15T22:00:05');

@@ -141,11 +141,44 @@ append 往后加（"只能加"本身就安全），replace / remove 必须命中
         writeBack: true
         searchTool: true                    # 注册 memory_search（主动回忆）
         # injectAtStep: 1                   # 在第几步注入，默认首步
-        # maxTurnChars: 800                 # 单条写回的内容上限
+        # maxTurnChars: 0                   # 单条写回上限；0（默认）= 不限制，原文一字不删
         # source: 'dsh:persona'             # 写回时的 source 标记
         # searchLimit: 10                   # 检索默认几条
-        # searchMaxLimit: 30                # 检索上限（防上下文被塞爆）
+        # searchMaxLimit: 0                # 检索上限；0（默认）= 不限制，想让模型一次多拿就往上填
+        # imageNote: true                   # 把聊天图片记成一行「图片：…」占位符（不复制图片本体）
 ```
+
+### 图片是怎么进记忆的（2026-10-13 加）
+
+**不复制图片本体**：宿主早就把每张聊天图永久落盘在
+`~/.dsh/attachments/v1/objects/<sha256 前2位>/<其余62位>`（内容寻址，同一张图只存一份，
+保留策略尚未实现 = 只进不出）。记忆库这边缺的从来不是存储，是**「那一轮有图」这句话**。
+
+写回时在正文**最前面**加一行：
+
+```
+图片：555e5eb3457e260487ceea1fe16ec05d229693e797591180e00c6b89f50283ea 截图.png 1080x2460 image/jpeg 261101字节
+```
+
+- 哈希**写全 64 位**（不写 `sha256:`，磁盘上没有它）—— 模型拿它自己就能拼出路径去 `read_image`；
+- 尺寸/字节数让它**不读图也能判断值不值得读**；
+- 文件名是给 FTS 用的**语义标签**（`memory_fts` 只索引 `content`，搜「截图」能命中）。
+
+三处缺一不可，少一处图就等于没存：
+
+| 处 | 作用 | 不在会怎样 |
+| --- | --- | --- |
+| `collectTurn` / `renderTurn` | 收图片块、拼占位符、**排在最前** | 一个字都不记；排后面会被字数上限和 `trimFlow` 裁掉 |
+| `renderHit` / `trimFlow` | 检索结果**行首**露出 `[图 文件名]` | 模型看不见"这条有图"，永远不会去 `memory_read` |
+| `memory_read` | 交出一个 `image` 块（多图只回**第一张**） | 只拿到哈希，看不到像素 |
+
+⚠️ **当前模型不声明图片输入**时，宿主会把图块降级成
+`[image omitted because this model accepts text only; attachment sha256:555e5eb3]` ——
+这是**明确降级不是报错**。所以"图能记下来"和"模型能看见它"是两件事，后者要等换模型。
+（`read_image` 那条路的门槛更硬：直接拒绝。）
+
+⚠️ **不复制原图的代价**：搬库/换机时 `memory.db` 要和 `~/.dsh/attachments` **一起搬**，
+否则占位符里的哈希全成死链。
 
 ## 三个关键设计（都是踩出来的，别"顺手优化"掉）
 
