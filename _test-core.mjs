@@ -1,9 +1,13 @@
 // 测 dsh-persona-memory 的核心逻辑（不启动 DSH，直接调导出的真实实现）
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   resolveConfig, fetchMemory, saveMemory, clampLimit,
   collectTurn, renderTurn, hasMemorySnapshot, textOf, stripSystemNoise,
   imageLineOf, imagesOfContent, imageTag, trimFlow, renderHit,
   memoryReadValue, imagePartOf,
+  syncImageToMedia, withMediaPath, mediaRelOf,
 } from './lib/index.js';
 
 const MEM = 'http://127.0.0.1:8787';
@@ -282,6 +286,51 @@ console.log('\n════ 7. memory_read 取值（带图那条要能把图块�
   ok(memoryReadValue({ id: 7, content: `图片：${HASH} x.png 1x1 image/png 1字节` }, false).images.length === 0,
     'imageNote 关掉时连图块都不解析（那是开关的意义）');
   ok(imagePartOf('图片：这不是哈希 无文件名 1x1 image/png 1字节') === null, '哈希不合法 → null（不构造假附件）');
+}
+
+console.log('\n════ 8. 图片镜像（记忆自足：db + data/media 就是一个完整记忆） ════');
+{
+  const HASH = '7f72799950d0c5ae659a11d366b05fc5db2599c6f29b518d2a1d57ecdda372d6';
+  const ATT = join(homedir(), '.dsh', 'attachments', 'v1', 'objects');
+  const MEDIA = join(homedir(), 'lxai-memory', 'data', 'media');
+  const off = { mediaDir: '', attachmentDir: '' };
+
+  ok(syncImageToMedia(HASH, off) === '', 'mediaDir 留空 = 关（老配置一行不用改）');
+  ok(syncImageToMedia('不是哈希', off) === '', '哈希看着不对 → 不动作');
+  ok(mediaRelOf(HASH, { mediaDir: 'X' }) === `media/7f/${HASH}`, '相对路径：前两位当子目录（和附件库同一套）');
+  ok(mediaRelOf(HASH, off) === '', '没配 mediaDir → 空');
+
+  // ⚠️ 这里只测"源不存在"那一支，**绝不往用户的 media 目录里写测试文件**。
+  //    真正落地那一支已经由 `_mirror-media.py` 对 311 个真实文件逐字节复验过了。
+  ok(!existsSync(join(ATT, 'ff', 'f'.repeat(64))), '测试前提：这个假哈希在附件库里确实不存在');
+  ok(syncImageToMedia('f'.repeat(64), { mediaDir: MEDIA, attachmentDir: ATT }) === '',
+    '★ 源文件不在 → 返回空（不抛、不阻塞写回）');
+  ok(syncImageToMedia(HASH, { mediaDir: MEDIA, attachmentDir: 'C:\\不存在的目录' }) === '',
+    '附件库路径写错 → 返回空（不抛）');
+
+  const line = `图片：${HASH} image.png 340x374 image/png 75820字节`;
+  const cfg = { mediaDir: MEDIA, attachmentDir: ATT };
+  const withPath = withMediaPath(line, cfg);
+  ok(withPath.endsWith(`media/7f/${HASH}`), '★ 镜像成功时把路径补进行尾', withPath.slice(-46));
+  ok(withMediaPath(withPath, cfg) === withPath, '★ 幂等：再调一次不会越加越长');
+  ok(withMediaPath(line, off) === line, '关掉时原样返回');
+  ok(withMediaPath('用户说：没有图', cfg) === '用户说：没有图', '不是图片行 → 原样返回');
+  // 文件名里有空格时不能按空格切 —— 得整段替换
+  const spaced = `图片：${HASH} 我 的 截 图.png 10x20 image/png 30字节`;
+  const ws = withMediaPath(spaced, cfg);
+  ok(ws.startsWith(spaced) && ws.endsWith(`media/7f/${HASH}`), '带空格的文件名不被截断');
+
+  const v = memoryReadValue(
+    { id: 820, ts: '2026-10-13 21:14', kind: 'event', source: 'dsh:persona',
+      content: `${withPath}\n用户说：看这张\n角色回答：嗯` },
+    true,
+  );
+  ok(v.text.startsWith('[#820 2026-10-13 21:14 事件 dsh:persona]（其中图片在记忆目录里也有一份：data/media/7f/'),
+    '★ 读全文时点明镜像位置（换机器后模型能直接 read_image 读它）');
+  ok(v.text.includes('用户说：看这张'), '正文一字没动（原文与库里逐字一致）');
+  ok(v.images.length === 1 && v.images[0].attachmentId === `sha256:${HASH}`, '图块照旧');
+  ok(!memoryReadValue({ id: 1, content: '没有图的记忆' }, true).text.includes('media/'),
+    '没图的记忆不加那句');
 }
 
 console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);
