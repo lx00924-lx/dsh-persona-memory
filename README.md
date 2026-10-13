@@ -1,6 +1,7 @@
 # dsh-persona-memory
 
-让 DSH 用本地模型时**记得住** —— 每轮把记忆库的内容送进上下文，答完再把对话存回去。
+让 DSH 用本地模型时**记得住** —— 记忆有新东西时（或刚开新会话、刚被压缩）把记忆库的内容送进上下文，
+答完再把对话存回去。**库没变就不重复送**（这条曾经是坏的，见下面 ②）。
 
 ## 它解决什么
 
@@ -20,13 +21,21 @@
 ## 验
 
 ```bash
-node _test-core.mjs           # 41 项单元测试（注入/写回），不用启动 DSH
-node _test-search.mjs         # 25 项单元测试（主动回忆），不用启动 DSH
-node _test-archive-tools.mjs  # 19 项：两个写档案的工具，**真的执行一遍**，不用启动 DSH
+node _test-inject-dedupe.mjs  # 44 项：注入去重 + 压缩补注（本地 mock 记忆库），不用启动 DSH
+node _test-core.mjs           # 109 项单元测试（注入/写回/图片），不用启动 DSH
+node _test-search.mjs         # 33 项单元测试（主动回忆），不用启动 DSH
+node _test-archive-tools.mjs  # 57 项：写档案的工具，**真的执行一遍**，不用启动 DSH
+node _test-diary-timer.mjs    # 85 项：日记定时器（判据抽成纯函数 + 假时钟），不用启动 DSH
 node _verify-inject.cjs       # 端到端：注入 + 写回（重启 DSH 之后跑）
 node _verify-search.cjs       # 端到端：memory_search 工具（重启 DSH 之后跑）
 node _test-writeback.cjs      # 写回完整性（用户 + 角色两半都在）
 ```
+
+⚠️ `_test-inject-dedupe.mjs` 是**这个仓库里最该保住的一套**：它测的两条
+（库没变就不注 / 压缩后必须补）正是"要么白烧上下文、要么失忆"的两端，
+而且**必须两条同时成立** —— 只测一条，另一条坏了照样全绿。
+它用的是进程内的 mock 记忆库，不碰真库（往真库塞测试数据是踩过的坑）。
+想连真库验一遍，用 `lxai-memory` 下的 `_verify-live-dedupe.mjs`（只读，不写任何记忆）。
 
 ⚠️ `_test-archive-tools.mjs` 为什么值得存在：用户插件**没有热重载**，改完必须重启 DSH，
 而"重启一次才发现工具有问题"代价很大（重启会杀掉正在跑的会话）。
@@ -35,7 +44,7 @@ node _test-writeback.cjs      # 写回完整性（用户 + 角色两半都在）
 
 ## 主动回忆：`memory_search`
 
-除了"每轮自动注入热区"，插件还注册一个工具让**模型自己**翻旧账：
+除了上面那套自动注入，插件还注册一个工具让**模型自己**翻旧账：
 
 ```
 memory_search(query, sinceDays?, untilDays?, kind?, limit?)
@@ -224,11 +233,39 @@ system prompt 只要有一个 token 变了，**从那个 token 起整个前缀�
 而记忆是每轮都可能变的东西。所以走"runtime context snapshot"这条路 ——
 和 DSH 自家的 `dsh-time-context` 同一套做法。
 
-**② 只在历史里没有快照时才注入。**
+**② 只在"模型眼前那份跟现在这份不一样"时才注入 —— 判据是**服务端指纹**。**
 
-每轮无脑注入的话，N 轮之后 history 里堆着 N 份几乎相同的记忆，白烧 token。
-先扫 messages 判断"现在到底有没有"，还有个额外好处：
-**DSH 压缩掉旧快照之后会自动补回来** —— 不依赖"第几轮"这种脆弱计数。
+⚠️ 2026-10-11 → 10-13 之间这一节写的是另一套，**代码也是错的那种**，别照着改回去。
+
+那时写的是"先扫 messages 判断历史里有没有快照"，还配了句"DSH 压缩掉旧快照后会自动补回来"。
+听着对，实际上 `agent/pre-step` 拿到的 `decision.messages` 是**这一轮待发的新消息**、
+**不是历史**（`dsh-agent-loop/lib/index.js:894` 的 `inbox.claim(target, turn)`）——
+历史里有没有快照它根本看不见，于是**每次都判"没有"，每轮都注一遍**。
+实测一个会话注了 **219 次**，两次压缩之间堆着 19~64 份同样的 3.6 万字符快照，
+把真对话挤出窗口、硬逼出 14 次压缩（设计是"最多一份"）。
+**方向跟当初担心的是反的：不是失忆，是把上下文烧穿。**
+
+现在的做法：**比指纹**。
+
+- 插件按会话记住"上次注进去那份"的指纹（`/context` 回的、**渲染结果**的 sha1 前 16 位）；
+- 每轮把它带回去（`knownFingerprint=`）。服务端说"一样"就只回 `{unchanged:true}`、
+  **不回正文**（几十字节 vs 三万多字符）；不一样 / 没带 → 照常回全文。
+- 代价是一次本地 HTTP（几十毫秒、**0 token**），换来的是"库没变就一份都不注"。
+
+⚠️ 指纹必须算**渲染结果**，不能算"库里有没有新行"：`dsh:persona` 原文**每轮都在长**，
+但它根本不进这段文本（进的是压缩结论 + 档案）—— 拿它当判据等于每轮都说"变了"，
+又退回"每条消息注一次"。算渲染结果天然正确，还白捡一条：
+`render_context_text` 头部写着"今天是几号"，**跨天指纹必然变**，插件会自动补一份带新日期的。
+
+**压缩之后怎么补**：光比指纹不够。压缩会把快照折掉，可那会儿**记忆库多半一个字没变** ——
+只比指纹就会判"不用注"，于是**模型眼前的记忆凭空消失**（真正会失忆的那条路）。
+所以另外监听 `session/event` 里的 `compaction/summary` / `compaction/prune`
+（`dsh-compaction` 经 `session/event` 这条 firehose 派发，官方 invariant 插件走的就是同一条路）：
+一收到就把该会话的记录置成**"作废但留痕"**，下一轮必注。
+`compaction/start` / `compaction/end` 只是事务括号，不算 —— 认它们会每压缩一次白注两份。
+
+新建会话、DSH 刚重启 → 手上没有记录 → 照常注一份（该刷新）。
+这两条路在 `_test-inject-dedupe.mjs` 里各有专门用例，**缺一条这个改动就是错的**。
 
 **③ 写回时必须过滤掉插件自己注入的消息。**
 
@@ -241,7 +278,11 @@ system prompt 只要有一个 token 变了，**从那个 token 起整个前缀�
 | 钩子 | 干什么 | 注意 |
 | :--- | :--- | :--- |
 | `agent/pre-step` | 注入 | ⚠️ 监听器**可以是 async** —— 因为 `SystemPrompt.assemble()` 里是 `await this.ctx.waterfall(...)`，所以能直接 await 记忆库的 HTTP |
-| `agent/turn-stopping` | 写回 | 签名 `{ agent, turn, signal }`，**没有 next**（不是 waterfall，是普通事件） |
+| `agent/turn-stopping` | 记下"哪一轮结束了" | 签名 `{ agent, turn, signal }`，**没有 next**（不是 waterfall，是普通事件）。真正写回要等 `turn/end`，见 ③ 上面那段 |
+| `session/event` | 写回 + 图片镜像 + **压缩补注** | 签名是 `(session, event)`，**不是对象解构**。它是**全量事件流**（firehose），`compaction/*` 也走这里。⚠️ 同一个事件可以挂**多个**监听器（`ctx._hooks[name]` 是数组），不会被顶掉 —— 上面两件事目前就是各挂一个 |
+
+⚠️ 那个"压缩补注"的监听器**必须留着**：它是"压缩折掉快照但记忆库没变"这条路上唯一的补注入口，
+删掉之后的现象是"聊着聊着模型突然不记得用户了"，而且**日志里什么都看不出来**。
 
 ## 依赖
 
