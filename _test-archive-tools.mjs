@@ -279,6 +279,32 @@ console.log('\n════ 8. diary_write / diary_read：按天写读，不用�
   }
 }
 
+console.log('\n════ 8. 工具输出 schema 与真实返回必须一致 ════');
+{
+  // ⚠️ 这一节是 2026-10-14 一个**真 bug** 换来的：
+  //    给 `searchMemory` 的返回加了 `matched` / `hint`，却**忘了在 `defineTool` 的
+  //    `output.schema` 里声明它们** —— 而那个 schema 是 `additionalProperties: false`，
+  //    于是工具输出校验直接失败，症状是 `memory_search` **整个不可用**：
+  //        tool "memory_search" returned invalid output: "value.matched" is not a declared property
+  //    ⚠️ 当时 388 项测试**全绿** —— 因为它们直接调 `searchMemory`，
+  //    **根本不走 defineTool 这一层校验**。这一节专门补上那道缝：
+  //    **返回结构改了，就必须同步改 schema，否则线上工具直接报错。**
+  for (const [name, tool] of tools) {
+    const props = tool.output?.schema?.properties ?? {};
+    const declared = new Set(Object.keys(props));
+    ok(declared.size > 0, `${name} 声明了输出 schema`, [...declared].join(','));
+    if (name !== 'memory_search') continue;
+    const v = await search.execute({ query: '锅贴', limit: 2 }, {});
+    const extra = Object.keys(v).filter((k) => !declared.has(k));
+    ok(extra.length === 0, '★ memory_search 的每个返回字段都在 schema 里声明过',
+      extra.length ? `❌ 未声明：${extra.join(', ')}` : Object.keys(v).join(', '));
+    const required = Object.entries(props).filter(([, s]) => s?.required).map(([k]) => k);
+    const missing = required.filter((k) => !(k in v));
+    ok(missing.length === 0, '★ 声明为 required 的字段确实都在返回里',
+      missing.length ? `❌ 缺：${missing.join(', ')}` : `${required.join(', ')} 齐`);
+  }
+}
+
 console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);
 console.log(fail === 0 ? '  🎉 全通过' : '  ⚠️ 有失败项');
 // ⚠️ 用 exitCode 而不是 process.exit()：后者会在还有 fetch 连接时硬退，
