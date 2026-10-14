@@ -202,9 +202,14 @@ console.log('\n════ 7. memory_read：把被裁掉的全文读回来 ═�
     const rid = Number(idm[1]);
     const got = await memoryRead.execute({ id: rid }, {});
     ok(got.found === true, 'memory_read 读得到全文', `#${rid}，${got.text.length} 字`);
-    ok(got.text.length >= found.results[0].length,
+    // ⚠️ 比的是**正文**，不是整行：结果行的结构是
+    //    `- [#id 时间 类型( ↳原文 #x)] 正文` —— 方括号里全是元信息。
+    //    拿整行长度比，等于把元信息算进了正文（2026-10-14 加了 `↳原文` 路标后，
+    //    这条断言就因为多出那几个字符而失败，而它测的本来是"正文有没有被裁"）。
+    const stripMeta = (s) => String(s ?? '').replace(/^- \[[^\]]*\]\s*/, '');
+    ok(stripMeta(got.text).length >= stripMeta(found.results[0]).length,
       '全文不短于搜索结果里那行（裁剪确实是"裁"，不是"错"）',
-      `${got.text.length} vs ${found.results[0].length}`);
+      `${stripMeta(got.text).length} vs ${stripMeta(found.results[0]).length}`);
   }
   const miss = await memoryRead.execute({ id: 99999999 }, {});
   ok(miss.found === false, '读不存在的 id → found:false（不抛）', miss.text.slice(0, 24));

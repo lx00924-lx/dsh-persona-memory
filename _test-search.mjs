@@ -1,5 +1,5 @@
 // 测 memory_search（主动回忆）—— 不启动 DSH，直接调导出的真实实现
-import { resolveConfig, searchMemory, renderHit, clampLimit } from './lib/index.js';
+import { resolveConfig, searchMemory, renderHit, clampLimit, fromTag } from './lib/index.js';
 
 const MEM = 'http://127.0.0.1:8787';
 let pass = 0, fail = 0;
@@ -35,6 +35,36 @@ console.log('\n════ 2. renderHit（渲染成一行） ════');
   ok(unknown.includes('weird'), '未知类型原样显示（不崩）');
   const multi = renderHit({ id: 4, kind: 'event', ts: '2026-10-09 10:00:00', content: 'a\nb\n\nc' });
   ok(!multi.includes('\n'), '内容里的换行被压平（保证一行一条）', JSON.stringify(multi));
+
+  // ── from:（结论 → 原文的跳转钩子，2026-10-14 加）──
+  //
+  // 服务端**一直**在返回体里带着 tags（压缩器打的 `from:782-790`），是这一层
+  // 没渲染它，于是模型搜到结论后不知道原文在哪，只能换关键词重搜（2026-10-14 查实）。
+  const concl = renderHit({
+    id: 792, kind: 'fact', ts: '2026-10-13 20:54:00', tokens: 30,
+    content: 'searchMaxLimit 已从 30 改成 0',
+    tags: ['from:782-790'],
+  });
+  ok(concl.includes('↳原文 #782-790'), '★ 结论行带上「从哪批原文提炼的」', concl);
+  ok(/^- \[#792 [^\]]*↳原文 #782-790\]/.test(concl),
+    '★ 路标在方括号里（和 id/时间/类型同级，裁剪时不会被吃掉）', concl.slice(0, 46));
+  const origin = renderHit({
+    id: 782, kind: 'event', ts: '2026-10-13 20:00:00', tokens: 30,
+    content: '用户说：…', tags: [],
+  });
+  ok(!origin.includes('↳原文'), '原文层没有 from: → 不加路标（不制造假跳转）', origin);
+  const noTags = renderHit({ id: 1, kind: 'fact', ts: '2026-10-09 09:37:00', tokens: 20, content: 'x' });
+  ok(!noTags.includes('↳原文'), '没有 tags 字段也不炸（老服务端）', noTags);
+  const longConcl = renderHit({
+    id: 5, kind: 'fact', ts: '2026-10-09 09:37:00', tokens: 9999,
+    content: 'x'.repeat(4000), tags: ['from:9-11'],
+  });
+  ok(longConcl.includes('↳原文 #9-11'), '★ 被裁的那条也带路标（裁掉的细节靠它找回）',
+    longConcl.slice(0, 40));
+
+  ok(fromTag({ tags: ['from:1-2', 'other'] }) === '1-2', 'fromTag 解析出区间', fromTag({ tags: ['from:1-2'] }));
+  ok(fromTag({ tags: ['x'] }) === '', '没有 from: → 空串');
+  ok(fromTag({}) === '' && fromTag(null) === '', '没有 tags / null → 空串（不抛）');
 
   // ⚠️ id 必须出现：太长的条目会被裁，没有 id 就**再也读不回全文**了
   ok(/^\- \[#\d+ /.test(line), '开头带 [#id]（被裁之后靠它去 memory_read 读全文）', line.slice(0, 20));
@@ -81,6 +111,19 @@ console.log('\n════ 3. searchMemory 真连记忆库 ════');
   const cat = await searchMemory(cfg, { query: '锅贴', limit: 5 }, null);
   ok(cat.count > 0, '关键词「锅贴」搜得到', `${cat.count} 条`);
   if (cat.count) console.log(`     ${cat.results[0].slice(0, 80)}`);
+
+  // ── matched（命中总数）—— 2026-10-14 加 ──
+  // ⚠️ 老服务端不给这个字段时回落成 count（语义 = "看起来就是全部"，与旧行为一致），
+  //    所以这几条断言在重启前后都成立。
+  //    真实效果实测过：搜 `searchMaxLimit` 给了 5 条、实际命中 20 条；
+  //    搜「桥接」给了 10 条、实际 64 条 —— **模型看不到这个数就不会去收窄**。
+  ok(Number.isFinite(all.matched) && all.matched >= all.count,
+    '★ 带 matched（命中总数）且不小于给的条数', `matched=${all.matched} count=${all.count}`);
+  ok(Number.isFinite(cat.matched) && cat.matched >= cat.count,
+    '★ 关键词查询也带 matched', `「锅贴」matched=${cat.matched} count=${cat.count}`);
+  ok(typeof all.hint === 'string', 'hint 是个字符串（没有就空串，不是 undefined）',
+    JSON.stringify(all.hint).slice(0, 60));
+  ok(all.results.every((r) => typeof r === 'string'), 'results 仍是一行一条的字符串数组');
 
   const noHit = await searchMemory(cfg, { query: 'ZZ不存在的词ZZ', limit: 5 }, null);
   ok(noHit.count === 0, '搜不到时返回 0 条（不是报错）');
