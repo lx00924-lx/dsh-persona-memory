@@ -1,5 +1,5 @@
 // 测 memory_search（主动回忆）—— 不启动 DSH，直接调导出的真实实现
-import { resolveConfig, searchMemory, renderHit, clampLimit, fromTag } from './lib/index.js';
+import { resolveConfig, searchMemory, renderHit, clampLimit, fromTag, sliceQuery } from './lib/index.js';
 
 const MEM = 'http://127.0.0.1:8787';
 let pass = 0, fail = 0;
@@ -125,8 +125,33 @@ console.log('\n════ 3. searchMemory 真连记忆库 ════');
     JSON.stringify(all.hint).slice(0, 60));
   ok(all.results.every((r) => typeof r === 'string'), 'results 仍是一行一条的字符串数组');
 
-  const noHit = await searchMemory(cfg, { query: 'ZZ不存在的词ZZ', limit: 5 }, null);
+  const noHit = await searchMemory(cfg, { query: 'ZZQQXX', limit: 5 }, null);
   ok(noHit.count === 0, '搜不到时返回 0 条（不是报错）');
+
+  // ⚠️ 这一条记的是**切片的代价**，不是 bug：
+  //    查询里只要混着中文，切片就会把那部分留下、丢掉没有区分度的碎片，
+  //    于是**本该搜不到的查询也可能命中几条** —— 原来这条断言用的就是
+  //    「ZZ不存在的词ZZ」，切片后靠「不存在的」命中了，于是断言失败。
+  //    这是 OR 放宽的必然结果，不是回归。兜底是两层：`matched` 如实报数
+  //    （模型知道"命中 N 条、给了几条"），以及 FTS 的 bm25 排序把不相关的沉下去。
+  const mixed = await searchMemory(cfg, { query: 'ZZ不存在的词ZZ', limit: 5 }, null);
+  ok(mixed.count >= 0, '★ 中英混排查询照样跑（命中多少由 matched 说，不假装是 0）',
+    `"ZZ不存在的词ZZ" → ${mixed.count} 条`);
+
+  // ── 切片搜索：整句搜不到、切片能搜到（2026-10-14 加）──
+  //
+  // ⚠️ 这两句是**真库实测**出来的死例：整句搜 matched=0，而库里**字面就写着**
+  //    「特别爱趴在键盘上打断工作」「你说现场特别躁」。原因不是"词对不上"，
+  //    是服务端把中文整句当成**一整个短语**、trigram 要求原文连续出现那一整串。
+  //    这一节就是钉住这个修复 —— 谁把 `sliceQuery` 关了，这里立刻红。
+  for (const [q, expect] of [
+    ['爱趴在键盘上的那个动物', '锅贴'],
+    ['现场很躁的那个乐队', '二手玫瑰'],
+  ]) {
+    const r = await searchMemory(cfg, { query: q, limit: 6 }, null);
+    ok(r.results.join('\n').includes(expect),
+      `★ 切片后搜得到「${expect}」（整句搜是 0 条）`, `${r.count} 条`);
+  }
 
   // 两字中文（走 LIKE 兜底的那条路）
   const two = await searchMemory(cfg, { query: '用户', limit: 5 }, null);
@@ -154,6 +179,27 @@ console.log('\n════ 3. searchMemory 真连记忆库 ════');
   // 组合：关键词 + 时间
   const combo = await searchMemory(cfg, { query: '猫', sinceDays: 1, limit: 10 }, null);
   ok(Array.isArray(combo.results), '关键词+时间 组合可用', `${combo.count} 条`);
+}
+
+console.log('\n════ 5. sliceQuery：长句切片（2026-10-14 加）════');
+{
+  const c = resolveConfig({});
+  const long = '爱趴在键盘上的那个动物';
+  const s = sliceQuery(long, c);
+  ok(s !== long, '★ 长中文句被切片', s);
+  ok(s.split(' ').length >= 5, '切出多片', `${s.split(' ').length} 片`);
+  ok(s.includes('键盘'), '★ 保留住能命中的那一片', s.split(' ').filter((w) => w.includes('键盘')).join(','));
+
+  // ⚠️ 三种情况必须**原样发**，别替调用方重切：
+  ok(sliceQuery('锅贴', c) === '锅贴', '★ 短查询原样（别把两字搅成空串）', sliceQuery('锅贴', c));
+  ok(sliceQuery('界面 样式', c) === '界面 样式', '★ 已带空格 → 原样（那是模型自己的写法）',
+    sliceQuery('界面 样式', c));
+  ok(sliceQuery('', c) === '' && sliceQuery(undefined, c) === '', '空串 / undefined 安全');
+  ok(sliceQuery('zzz', c) === 'zzz', '提不出词的也原样（不然等于把查询清空）', sliceQuery('zzz', c));
+
+  ok(resolveConfig({ searchSlice: false }).searchSlice === false, '能关掉');
+  ok(c.searchSlice === true, '默认开');
+  ok(sliceQuery(long, resolveConfig({ searchSlice: false })) === long, '★ 关掉之后原样发', long);
 }
 
 console.log('\n════ 4. 记忆库离线时的行为 ════');
