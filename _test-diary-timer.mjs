@@ -222,7 +222,16 @@ function makeCtx({ live = null, resumeFails = false, resumeReturns = null } = {}
   const handlers = new Map();
   const ctx = {
     tools: { register: () => {} },
-    on: (name, fn) => { handlers.set(name, fn); return () => {}; },
+    // ⚠️ 真实 cordis 是**多监听器**：`_hooks[name] ||= []`，prepend 走 unshift、
+    // 否则 push（cordis/src/events.ts:255、:299）。这个 mock 原来是覆盖式的
+    // `handlers.set(name, fn)` —— 插件一旦挂第二个同类型钩子，前一个就被顶掉，
+    // 而真实的 DSH 不会那样，测试却因此给出假信号（2026-10-14 加指针提示时撞到）。
+    on: (name, fn, opts) => {
+      if (!handlers.has(name)) handlers.set(name, []);
+      if (opts?.prepend) handlers.get(name).unshift(fn);
+      else handlers.get(name).push(fn);
+      return () => {};
+    },
     effect: (fn) => { cleanups.push(fn()); },
     agents: {
       get: (id) => (live && id === live.id ? live : undefined),
@@ -372,9 +381,14 @@ try {
 
   // 现在有人说话了：pre-step 钩子会记下这个会话
   //（injectEnabled: false → 钩子在取记忆之前就返回，不联网）
-  const preStep = nt.handlers.get('agent/pre-step');
-  ok(typeof preStep === 'function', 'apply() 挂了 agent/pre-step 钩子（靠它记最近活跃会话）');
-  await preStep({ agent: later, turn: 1, step: 0 }, async () => ({ messages: [] }));
+  const preSteps = nt.handlers.get('agent/pre-step') ?? [];
+  ok(preSteps.length >= 1, 'apply() 挂了 agent/pre-step 钩子（靠它记最近活跃会话）',
+    `${preSteps.length} 个`);
+  // ⚠️ 遍历调用**所有**同类型钩子：真实 cordis 就是把整条链走完的，
+  // 只调第一个会漏掉后面注册的那个（比如指针提示）。
+  for (const h of preSteps) {
+    await h({ agent: later, turn: 1, step: 0 }, async () => ({ messages: [] }));
+  }
 
   setClock('2026-10-15T22:01:35');
   tickNT();
