@@ -29,6 +29,7 @@ const fakeCtx = {
 console.log('════ 1. apply() 注册出了哪些工具 ════');
 apply(fakeCtx, { memoryUrl: MEM });
 ok(tools.has('memory_search'), 'memory_search 还在（没被改坏）');
+ok(tools.has('memory_search_similar'), '注册了 memory_search_similar（向量检索，可选功能）');
 ok(tools.has('archive_append'), '注册了 archive_append');
 ok(tools.has('archive_remove'), '注册了 archive_remove');
 ok(tools.has('archive_replace'), '注册了 archive_replace');
@@ -36,7 +37,7 @@ ok(tools.has('archive_read'), '注册了 archive_read');
 ok(tools.has('memory_read'), '注册了 memory_read（读被裁掉的全文）');
 ok(tools.has('diary_write'), '注册了 diary_write（按天写日记，不用给锚点）');
 ok(tools.has('diary_read'), '注册了 diary_read');
-ok(tools.size === 8, '一共 8 个工具', `实际 ${tools.size} 个：${[...tools.keys()].join(', ')}`);
+ok(tools.size === 9, '一共 9 个工具', `实际 ${tools.size} 个：${[...tools.keys()].join(', ')}`);
 
 const append = tools.get('archive_append');
 const remove = tools.get('archive_remove');
