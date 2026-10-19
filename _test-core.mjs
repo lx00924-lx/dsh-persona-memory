@@ -8,6 +8,7 @@ import {
   imageLineOf, imagesOfContent, imageTag, trimFlow, renderHit,
   memoryReadValue, imagePartOf,
   syncImageToMedia, withMediaPath, mediaRelOf, syncImagesInEvent,
+  memoryBudget, archiveBudget,
 } from './lib/index.js';
 
 const MEM = 'http://127.0.0.1:8787';
@@ -209,7 +210,11 @@ console.log('\n════ 5. renderTurn ════');
   ok(trimmed.startsWith('[图] '), '★ 超长条目被裁时，图片标记活着（排在行首）', trimmed.slice(0, 8));
   ok(!trimmed.includes(HASH.slice(0, 20)), '裁切后不塞完整哈希（省 token，要哈希就 memory_read）');
   const hit = renderHit({ id: 469, ts: '2026-10-11 13:41', kind: 'event', tokens: 500, content: long });
-  ok(hit.startsWith('- [#469 2026-10-11 13:41 事件] [图]'), '★ 检索结果行首就看得见"有图"');
+  // ⚠️ 断言曾写死旧格式 `- [#469 2026-10-11 13:41 事件] [图]`，
+  //    后来 renderHit 加了来源标记（`◇原文`）、图标记也带上了尺寸，
+  //    于是每次跑都失败。这里钉的是**行首能看到 id / 事件 / [图]** 这件事。
+  ok(/^- \[#469 [^\]]*事件\] \[图[^\]]*\]/.test(hit),
+    '★ 检索结果行首就看得见"有图"', hit.slice(0, 46));
   ok((hit.match(/\[图\]/g) ?? []).length === 1, '★ 图标记只出现一次（renderHit 与 trimFlow 不能各加一遍）');
 
   const named = imageLineOf({ attachment: { attachmentId: 'sha256:' + HASH, mediaType: 'image/png', width: 10, height: 20, bytes: 30, name: '截图.png' } });
@@ -348,6 +353,38 @@ console.log('\n════ 8. 图片镜像（记忆自足：db + data/media 就
   ok(syncImagesInEvent({ type: 'user/message', data: {} }, cfg).length === 0, '没有 content → 空（不炸）');
   ok(syncImagesInEvent(imgEvent, { mediaDir: MEDIA, attachmentDir: 'C:\\不存在' }).length === 0,
     '附件库路径错 → 空（不抛、不影响对话）');
+}
+
+console.log('\n════ 9. 注入预算：按比例还是固定值（2026-10-19 补的）════');
+{
+  // ── memoryBudget：有窗口按比例，没窗口用固定值，且**比例值不能小于固定值** ──
+  const m = (o) => memoryBudget(resolveConfig(o));
+  ok(m({}) === 2000, '没填窗口 → 用固定值 2000', String(m({})));
+  ok(m({ contextWindow: 0 }) === 2000, 'contextWindow=0 → 用固定值', String(m({ contextWindow: 0 })));
+  ok(m({ contextWindow: 'abc' }) === 2000, '窗口填了非数字 → 回落固定值', String(m({ contextWindow: 'abc' })));
+  ok(m({ contextWindow: 15000 }) === 3000, '窗口 15K × 20% = 3000', String(m({ contextWindow: 15000 })));
+  ok(m({ contextWindow: 1000000 }) === 200000, '窗口 1M × 20% = 20 万', String(m({ contextWindow: 1000000 })));
+  // ⚠️ 这条是真正要钉的：窗口填小了（比如填错成 8000），按比例只有 1600，
+  //    那会把记忆饿到比默认还少 —— Math.max 兜住，必须仍给 2000。
+  ok(m({ contextWindow: 8000 }) === 2000, '★ 窗口填错成 8000 → 不能被饿到 1600', String(m({ contextWindow: 8000 })));
+
+  // ── archiveBudget：比例 + 绝对上限；没窗口时保守 1500（不反客为主挤掉记忆）──
+  const a = (o) => archiveBudget(resolveConfig(o));
+  ok(a({}) === 1500, '没填窗口 → 保守 1500（不反客为主）', String(a({})));
+  ok(a({ contextWindow: 15000 }) === 1500, '窗口 15K × 10% = 1500', String(a({ contextWindow: 15000 })));
+  // ⚠️ 绝对上限：1M × 10% = 10 万 token 给四份 .md 纯属浪费
+  ok(a({ contextWindow: 1000000 }) === 8000, '★ 窗口 1M → 被 8000 上限压住，不是 10 万', String(a({ contextWindow: 1000000 })));
+  ok(a({ contextWindow: 1000000, archiveMaxTokens: 3000 }) === 3000, '自定义上限 3000 生效');
+  ok(a({ archiveMaxTokens: 1000 }) === 1000, '没窗口 + 自定义上限 1000 → 取小的', String(a({ archiveMaxTokens: 1000 })));
+  // 窗口刚好卡在边界：15K × 10% = 1500 = 保守值
+  // 14999 × 0.1 = 1499.9 → Math.round 给 1500（说明真的在算，不是直接返回常量）
+  ok(a({ contextWindow: 14999 }) === 1500, '窗口 14999 × 10% = 1499.9 → 四舍五入 1500', String(a({ contextWindow: 14999 })));
+
+  // ── 同一份 cfg 两个预算各算各的，且都要能传下去（档案段截断在服务端按它干）──
+  const c9 = resolveConfig({ contextWindow: 1000000 });
+  ok(memoryBudget(c9) === 200000 && archiveBudget(c9) === 8000,
+    '同一份 cfg：记忆 20 万 / 档案 8000，互不影响',
+    `mem=${memoryBudget(c9)} arc=${archiveBudget(c9)}`);
 }
 
 console.log(`\n════ 汇总：${pass} 通过 / ${fail} 失败 ════`);

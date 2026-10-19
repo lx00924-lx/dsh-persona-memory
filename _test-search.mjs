@@ -27,7 +27,9 @@ console.log('\n════ 2. renderHit（渲染成一行） ════');
     id: 1, kind: 'fact', ts: '2026-10-09 09:37:16', tokens: 20,
     content: '用户养了一只叫「锅贴」的橘猫',
   });
-  ok(line === '- [#1 2026-10-09 09:37 事实] 用户养了一只叫「锅贴」的橘猫', '格式正确', line);
+  // ⚠️ 旧期望没有来源标记。renderHit 现在**必带**它（layer 缺省 = 3 = 原文）——
+  //    否则「结论」和「原文」分不清，模型会把同一件事的两条当成两件事。
+  ok(line === '- [#1 2026-10-09 09:37 ◇原文 事实] 用户养了一只叫「锅贴」的橘猫', '格式正确', line);
   ok(line.includes('09:37'), '★时间给到分钟（注入那边只到天）');
   const ev = renderHit({ id: 2, kind: 'promise', ts: '2026-10-08 21:00:00', content: '答应过 x' });
   ok(ev.includes('承诺'), '类型译成中文');
@@ -90,10 +92,12 @@ console.log('\n════ 2b. 长条被裁成摘要，短条原样给 ══�
   ok(/^\- \[#9 /.test(cut), '裁过的也带 id');
 
   const short = {
-    id: 10, kind: 'fact', ts: '2026-10-09 09:37:16', tokens: 33, source: 'compressed',
+    id: 10, kind: 'fact', ts: '2026-10-09 09:37:16', tokens: 33, layer: 0,
     content: '用户养了一只叫「锅贴」的橘猫',
   };
-  ok(renderHit(short) === '- [#10 2026-10-09 09:37 事实] 用户养了一只叫「锅贴」的橘猫',
+  // ⚠️ 旧测试传的是 `source:'compressed'`，但 renderHit 看的是 `layer`
+  //    （层号由服务端给，插件不自己再判一次）。要测结论层就得传 `layer: 0`。
+  ok(renderHit(short) === '- [#10 2026-10-09 09:37 ◆结论 事实] 用户养了一只叫「锅贴」的橘猫',
      '短条（结论层）原样给全文，一个字不裁');
 
   // 没有 tokens 字段（老服务）→ 一律当短的，给全文（安全侧）
